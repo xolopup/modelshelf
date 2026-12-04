@@ -3,7 +3,9 @@
 Image embeddings are stored in shelf.db (ai_embed), so a changed vocab.txt only needs re-scoring.
 Tags go to ai_tags (kept across `glbshelf index` runs) and are copied into tags with source 'ai'.
 
-  python classify.py [--root DIR] [--sample N] [--show TEXT] [--rescore]
+  python classify.py --db shelf.db --thumbs THUMBS_DIR --vocab vocab.txt [--sample N] [--show TEXT]
+
+Prints "PROGRESS done total" lines while embedding (the app shows them as a progress bar).
 """
 import argparse
 import os
@@ -56,20 +58,22 @@ def load_vocab(path):
     return out
 
 
-def open_db(root):
-    c = sqlite3.connect(os.path.join(root, ".glbshelf", "shelf.db"))
+def open_db(path):
+    c = sqlite3.connect(path, timeout=30)
     c.executescript(
-        """CREATE TABLE IF NOT EXISTS ai_embed(rel TEXT PRIMARY KEY, stamp INTEGER, model TEXT, vec BLOB);
-           CREATE TABLE IF NOT EXISTS ai_tags(rel TEXT NOT NULL, tag TEXT NOT NULL, score REAL, PRIMARY KEY(rel, tag));"""
+        """CREATE TABLE IF NOT EXISTS ai_embed(path TEXT PRIMARY KEY, stamp INTEGER, model TEXT, vec BLOB);
+           CREATE TABLE IF NOT EXISTS ai_tags(path TEXT NOT NULL, tag TEXT NOT NULL, score REAL, PRIMARY KEY(path, tag));"""
     )
+    # embeddings of files that left the index
+    c.execute("DELETE FROM ai_embed WHERE path NOT IN (SELECT path FROM models)")
+    c.commit()
     return c
 
 
-def embed_missing(c, root, model, preprocess, dev, batch):
-    thumbs = os.path.join(root, ".glbshelf", "thumbs")
-    have = {r: (s, m) for r, s, m in c.execute("SELECT rel, stamp, model FROM ai_embed")}
+def embed_missing(c, thumbs, model, preprocess, dev, batch):
+    have = {r: (s, m) for r, s, m in c.execute("SELECT path, stamp, model FROM ai_embed")}
     todo = []
-    for rel, thumb in c.execute("SELECT rel, thumb FROM models WHERE thumb IS NOT NULL"):
+    for rel, thumb in c.execute("SELECT path, thumb FROM models WHERE thumb IS NOT NULL"):
         p = os.path.join(thumbs, thumb + ".jpg")
         try:
             stamp = int(os.stat(p).st_mtime)
@@ -77,7 +81,7 @@ def embed_missing(c, root, model, preprocess, dev, batch):
             continue
         if have.get(rel) != (stamp, MODEL[0]):
             todo.append((rel, p, stamp))
-    print(f"embedding {len(todo)} thumbnails ({len(have)} cached)", flush=True)
+    print(f"reading {len(todo)} new thumbnails ({len(have)} already known)", flush=True)
     if not todo:
         return
 
@@ -94,14 +98,12 @@ def embed_missing(c, root, model, preprocess, dev, batch):
                 f = model.encode_image(x)
                 f = torch.nn.functional.normalize(f.float(), dim=-1).cpu().numpy().astype(np.float16)
             c.executemany(
-                "INSERT OR REPLACE INTO ai_embed(rel, stamp, model, vec) VALUES(?,?,?,?)",
+                "INSERT OR REPLACE INTO ai_embed(path, stamp, model, vec) VALUES(?,?,?,?)",
                 [(r, s, MODEL[0], v.tobytes()) for (r, _, s), v in zip(chunk, f)],
             )
             c.commit()
             n = i + len(chunk)
-            if n % (batch * 20) < batch or n == len(todo):
-                rate = n / max(time.time() - t0, 1e-6)
-                print(f"  {n}/{len(todo)}  {rate:.0f}/s", flush=True)
+            print(f"PROGRESS {n} {len(todo)}", flush=True)
 
 
 def text_features(model, tokenizer, prompts, dev):
@@ -115,7 +117,7 @@ def text_features(model, tokenizer, prompts, dev):
 
 
 def score(c, vocab, txt, scale, bias, only=None):
-    rows = c.execute("SELECT rel, vec FROM ai_embed WHERE model=?", (MODEL[0],)).fetchall()
+    rows = c.execute("SELECT path, vec FROM ai_embed WHERE model=?", (MODEL[0],)).fetchall()
     if only:
         rows = [r for r in rows if only.lower() in r[0].lower()]
     rels = [r for r, _ in rows]
@@ -147,12 +149,12 @@ def score(c, vocab, txt, scale, bias, only=None):
 def write(c, result):
     c.execute("DELETE FROM ai_tags")
     c.executemany(
-        "INSERT INTO ai_tags(rel, tag, score) VALUES(?,?,?)",
+        "INSERT INTO ai_tags(path, tag, score) VALUES(?,?,?)",
         [(rel, t, s) for rel, tags in result.items() for t, s in tags.items()],
     )
     c.execute("DELETE FROM tags WHERE source='ai'")
     c.execute(
-        "INSERT OR IGNORE INTO tags(model_id, tag, source) SELECT m.id, a.tag, 'ai' FROM ai_tags a JOIN models m ON m.rel=a.rel"
+        "INSERT OR IGNORE INTO tags(model_id, tag, source) SELECT m.id, a.tag, 'ai' FROM ai_tags a JOIN models m ON m.path=a.path"
     )
     c.execute("DELETE FROM fts")
     c.execute(
@@ -164,7 +166,8 @@ def write(c, result):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--root", default=r"D:\gamerips\out_resonite")
+    ap.add_argument("--db", required=True, help="the library's shelf.db")
+    ap.add_argument("--thumbs", required=True, help="the library's thumbs folder")
     ap.add_argument("--vocab", default=os.path.join(HERE, "vocab.txt"))
     ap.add_argument("--batch", type=int, default=64)
     ap.add_argument("--show", help="only print tags for models whose path contains this (no DB write)")
@@ -176,9 +179,9 @@ def main():
     model, _, preprocess = open_clip.create_model_and_transforms(MODEL[0], pretrained=MODEL[1], device=dev, precision="fp16" if dev == "cuda" else "fp32")
     model.eval()
     tokenizer = open_clip.get_tokenizer(MODEL[0])
-    c = open_db(args.root)
+    c = open_db(args.db)
 
-    embed_missing(c, args.root, model, preprocess, dev, args.batch)
+    embed_missing(c, args.thumbs, model, preprocess, dev, args.batch)
     vocab = load_vocab(args.vocab)
     txt = text_features(model, tokenizer, [v[2] for v in vocab], dev)
     scale = float(model.logit_scale.exp().item())
@@ -198,7 +201,7 @@ def main():
     res = score(c, vocab, txt, scale, bias)
     write(c, res)
     n = sum(len(t) for t in res.values())
-    print(f"ai tags written: {n} tags on {len(res)} models", flush=True)
+    print(f"{n} tags on {len(res)} models", flush=True)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,8 @@
 //! egui browser in the Avipack TUI look: search box, tag chips, thumbnail grid, details panel.
+use crate::index::{Event, Library};
 use crate::theme::{self, Palette};
-use crate::{db, index, widgets};
+use crate::{ai, db, index, widgets};
+use std::sync::atomic::{AtomicBool, Ordering};
 use anyhow::Result;
 use eframe::egui;
 use std::collections::{HashMap, HashSet};
@@ -9,16 +11,12 @@ use std::path::{Path, PathBuf};
 
 const HELP: &str = "words: prefix match on name, tags, materials, clip and item names\n\
 classifier tags: ai:chair ai:furniture material:metal form:handheld\n\
-\"a phrase\"   key:value exact tag (game:votv, size:large, color:red, tag:mine)\n\
+\"a phrase\"   key:value exact tag (root:models, folder:props, size:large, color:red, tag:mine)\n\
 -word / -key:value excludes   tag:foo* prefix\n\
 numbers: clips>10 verts<5000 tris>1e5 bones>0 height>2 width<1 mb>50";
 
-pub fn run(root: PathBuf) -> Result<()> {
-    let dbp = index::data_dir(&root).join("shelf.db");
-    if !dbp.exists() {
-        anyhow::bail!("no index at {} - run `glbshelf index` first", dbp.display());
-    }
-    let conn = db::open(&dbp)?;
+pub fn run(lib: Library) -> Result<()> {
+    let conn = lib.open()?;
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_inner_size([1500.0, 950.0]).with_title("glbshelf"),
         ..Default::default()
@@ -28,8 +26,11 @@ pub fn run(root: PathBuf) -> Result<()> {
         opts,
         Box::new(move |cc| {
             theme::apply(&cc.egui_ctx);
-            let mut app = App::new(root, conn);
+            let mut app = App::new(lib, conn);
             app.refresh();
+            if !app.roots.is_empty() {
+                app.start_job(JobKind::Index); // pick up new and changed files
+            }
             Ok(Box::new(app))
         }),
     )
@@ -37,8 +38,16 @@ pub fn run(root: PathBuf) -> Result<()> {
 }
 
 struct App {
-    root: PathBuf,
+    lib: Library,
     thumbs: PathBuf,
+    roots: Vec<db::Root>,
+    sel_root: Option<i64>,
+    confirm_remove: Option<i64>,
+    show_folders: bool,
+    job: Option<Job>,
+    /// another scan was asked for while a job ran
+    rescan: bool,
+    confirm_ai: bool,
     conn: rusqlite::Connection,
     query: String,
     last_query: String,
@@ -97,12 +106,20 @@ struct AutoScroll {
 }
 
 impl App {
-    fn new(root: PathBuf, conn: rusqlite::Connection) -> Self {
-        let thumbs = index::data_dir(&root).join("thumbs");
+    fn new(lib: Library, conn: rusqlite::Connection) -> Self {
+        let thumbs = lib.thumbs();
         let total: i64 = conn.query_row("SELECT count(*) FROM models", [], |r| r.get(0)).unwrap_or(0);
+        let roots = db::roots(&conn).unwrap_or_default();
         Self {
-            root,
+            lib,
             thumbs,
+            show_folders: roots.is_empty(),
+            roots,
+            sel_root: None,
+            confirm_remove: None,
+            job: None,
+            rescan: false,
+            confirm_ai: false,
             conn,
             query: String::new(),
             last_query: "\u{0}".into(),
@@ -152,8 +169,208 @@ impl App {
         self.detail = db::detail(&self.conn, id).ok().flatten();
     }
 
-    fn abs(&self, rel: &str) -> PathBuf {
-        self.root.join(rel.replace('/', "\\"))
+    fn reload_roots(&mut self) {
+        self.roots = db::roots(&self.conn).unwrap_or_default();
+    }
+
+    /// Run indexing / AI work on a thread; events come back through a channel.
+    fn start_job(&mut self, kind: JobKind) {
+        if self.job.is_some() {
+            if kind == JobKind::Index {
+                self.rescan = true;
+            }
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (lib, c2) = (self.lib.clone(), cancel.clone());
+        std::thread::spawn(move || {
+            let sink = |e: Event| {
+                let _ = tx.send(JobMsg::Ev(e));
+            };
+            let r = match kind {
+                JobKind::Index => index::run(&lib, &index::Opts::default(), &sink, &c2),
+                JobKind::SetupAi => ai::setup(&lib, &sink, &c2).and_then(|s| ai::classify(&lib, &sink, &c2).map(|_| s)),
+                JobKind::Classify => ai::classify(&lib, &sink, &c2).map(|_| "√ AI tags updated".to_string()),
+            };
+            let _ = tx.send(JobMsg::Finished(r.map_err(|e| format!("{e:#}"))));
+        });
+        let label = match kind {
+            JobKind::Index => "Looking for models",
+            JobKind::SetupAi => "AI setup",
+            JobKind::Classify => "AI tags",
+        };
+        self.job = Some(Job { rx, cancel, label: label.into(), done: 0, total: 0, line: String::new() });
+    }
+
+    /// Take in the job's events: progress, refreshes, the final result.
+    fn pump_job(&mut self, ctx: &egui::Context) {
+        let Some(job) = &mut self.job else { return };
+        let mut changed = false;
+        let mut finished: Option<Result<String, String>> = None;
+        while let Ok(m) = job.rx.try_recv() {
+            match m {
+                JobMsg::Ev(Event::Status(s)) => job.line = s,
+                JobMsg::Ev(Event::Progress { label, done, total }) => {
+                    job.label = label;
+                    job.done = done;
+                    job.total = total;
+                }
+                JobMsg::Ev(Event::Changed) => changed = true,
+                JobMsg::Finished(r) => finished = Some(r),
+            }
+        }
+        if changed {
+            self.tags_dirty = true;
+            self.last_query.push('\u{0}');
+            self.reload_roots();
+        }
+        if let Some(r) = finished {
+            self.status = match r {
+                Ok(s) => s,
+                Err(e) => format!("error: {e}"),
+            };
+            self.job = None;
+            self.tags_dirty = true;
+            self.last_query.push('\u{0}');
+            self.reload_roots();
+            if let Some(id) = self.selected {
+                self.detail = db::detail(&self.conn, id).ok().flatten();
+            }
+            if std::mem::take(&mut self.rescan) {
+                self.start_job(JobKind::Index);
+            }
+        } else {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+    }
+
+    fn add_folder(&mut self, dir: &Path) {
+        match index::norm_dir(dir) {
+            Ok(path) => match db::add_root(&self.conn, &path, false) {
+                Ok(true) => {
+                    self.status = format!("√ added {path}");
+                    self.reload_roots();
+                    self.sel_root = self.roots.iter().find(|r| r.path == path).map(|r| r.id);
+                    self.start_job(JobKind::Index);
+                }
+                Ok(false) => self.status = format!("{path} is already in the list"),
+                Err(e) => self.status = format!("error: {e}"),
+            },
+            Err(e) => self.status = format!("error: {e}"),
+        }
+    }
+
+    fn remove_folder(&mut self, id: i64) {
+        match db::remove_root(&self.conn, id) {
+            Ok(thumbs) => {
+                index::delete_thumbs(&self.lib, &thumbs);
+                self.status = "√ folder removed from glbshelf (its files are untouched)".into();
+            }
+            Err(e) => self.status = format!("error: {e}"),
+        }
+        self.sel_root = None;
+        self.selected = None;
+        self.detail = None;
+        self.tags_dirty = true;
+        self.last_query.push('\u{0}');
+        self.reload_roots();
+    }
+
+    fn pick_folder(&mut self) {
+        if let Some(d) = rfd::FileDialog::new().set_title("Add a folder with .glb models").pick_folder() {
+            self.add_folder(&d);
+        }
+    }
+
+    /// Left panel: the folders, the AI tagger, the library location.
+    fn folders_panel(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let busy = self.job.is_some();
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            widgets::section(ui, "Folders", Some("Folders with .glb models. They are checked for new and changed files when glbshelf starts and when you add one. You can also drop a folder on the window."), |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let w = ui.available_width();
+                let roots = self.roots.clone();
+                for r in &roots {
+                    let name = Path::new(&r.path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| r.path.clone());
+                    let sel = self.sel_root == Some(r.id);
+                    if widgets::menu_row(ui, sel, &name, &r.models.to_string(), w).on_hover_text(&r.path).clicked() {
+                        self.sel_root = if sel { None } else { Some(r.id) };
+                        self.confirm_remove = None;
+                    }
+                    if sel {
+                        ui.add_space(4.0);
+                        ui.spacing_mut().item_spacing.y = theme::SPACE_Y;
+                        ui.add(egui::Label::new(egui::RichText::new(&r.path).color(p.muted)).wrap());
+                        let tip = "Turn on for Unreal and other game exports whose thumbnails show the model from behind. The folder is rendered again.";
+                        if widgets::chip(ui, r.flip, false, "faces -Z (Unreal)", "").on_hover_text(tip).clicked() {
+                            let _ = db::set_root_flip(&self.conn, r.id, !r.flip);
+                            self.reload_roots();
+                            self.start_job(JobKind::Index);
+                        }
+                        ui.horizontal_wrapped(|ui| {
+                            let tag = format!("root:{}", name.to_lowercase());
+                            if widgets::button(ui, "Show").on_hover_text(format!("Search {tag}")).clicked() {
+                                self.query = tag;
+                            }
+                            if widgets::button(ui, "Open").on_hover_text("Open the folder in Explorer").clicked() {
+                                let _ = spawn(std::process::Command::new("explorer").arg(&r.path));
+                            }
+                            if self.confirm_remove == Some(r.id) {
+                                if widgets::primary(ui, "Remove").on_hover_text("Takes it out of glbshelf. The files stay where they are.").clicked() {
+                                    self.remove_folder(r.id);
+                                }
+                                if widgets::ghost(ui, "Keep").clicked() {
+                                    self.confirm_remove = None;
+                                }
+                            } else if ui.add_enabled_ui(!busy, |ui| widgets::ghost(ui, "Remove…")).inner.on_disabled_hover_text("Wait for the current job to finish").clicked() {
+                                self.confirm_remove = Some(r.id);
+                            }
+                        });
+                        ui.add_space(6.0);
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                    }
+                }
+                ui.spacing_mut().item_spacing.y = theme::SPACE_Y;
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    if widgets::link(ui, "+ Add folder…").clicked() {
+                        self.pick_folder();
+                    }
+                    if !self.roots.is_empty() && ui.add_enabled_ui(!busy, |ui| widgets::button(ui, "Check again")).inner.on_hover_text("Look for new and changed files in every folder").clicked() {
+                        self.start_job(JobKind::Index);
+                    }
+                });
+            });
+            widgets::section(ui, "AI tags", Some("An image model looks at every thumbnail and adds tags like ai:chair, material:wood and form:handheld. It runs on your PC."), |ui| {
+                if ai::installed(&self.lib) {
+                    ui.label(egui::RichText::new("√ set up").color(p.success));
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.add_enabled_ui(!busy, |ui| widgets::button(ui, "Tag again")).inner.on_hover_text("Run after editing the word list").clicked() {
+                            self.start_job(JobKind::Classify);
+                        }
+                        if widgets::ghost(ui, "Edit word list").on_hover_text("One label per line. Run Tag again afterwards.").clicked() {
+                            let v = ai::vocab(&self.lib);
+                            if !v.is_file() {
+                                let _ = ai::classify_prepare(&self.lib);
+                            }
+                            let _ = spawn(std::process::Command::new("notepad").arg(&v));
+                        }
+                    });
+                } else {
+                    ui.label(egui::RichText::new("Not set up").color(p.muted));
+                    if ui.add_enabled_ui(!busy, |ui| widgets::button(ui, "Set up AI tags…")).inner.clicked() {
+                        self.confirm_ai = true;
+                    }
+                }
+            });
+            widgets::section(ui, "Library", Some("Where glbshelf keeps its index, thumbnails and AI tagger. Set GLBSHELF_HOME to move it."), |ui| {
+                ui.add(egui::Label::new(egui::RichText::new(self.lib.dir.display().to_string()).color(p.muted)).wrap());
+                if widgets::ghost(ui, "Open").clicked() {
+                    let _ = spawn(std::process::Command::new("explorer").arg(&self.lib.dir));
+                }
+            });
+        });
     }
 
     fn tex(&mut self, thumb: &str, small: bool) -> Option<egui::load::SizedTexture> {
@@ -231,7 +448,7 @@ impl App {
             self.query.truncate(cut);
         }
         self.query.push_str(&sg.insert);
-        // a finished term gets a space; "game:" / "clips>" wait for the value
+        // a finished term gets a space; "root:" / "clips>" wait for the value
         if !sg.insert.ends_with([':', '>', '<']) {
             self.query.push(' ');
         }
@@ -347,8 +564,9 @@ impl App {
         };
     }
 
-    fn act(&mut self, rel: &str, what: Action) {
-        let p = self.abs(rel);
+    fn act(&mut self, path: &str, what: Action) {
+        let p = PathBuf::from(path);
+        let rel = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         let r: Result<String> = (|| {
             match what {
                 Action::Open => {
@@ -377,6 +595,27 @@ impl App {
         })();
         self.status = r.unwrap_or_else(|e| format!("error: {e}"));
     }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum JobKind {
+    Index,
+    SetupAi,
+    Classify,
+}
+
+enum JobMsg {
+    Ev(Event),
+    Finished(Result<String, String>),
+}
+
+struct Job {
+    rx: mpsc::Receiver<JobMsg>,
+    cancel: Arc<AtomicBool>,
+    label: String,
+    done: usize,
+    total: usize,
+    line: String,
 }
 
 #[derive(Clone, Copy)]
@@ -482,9 +721,13 @@ impl eframe::App for App {
             }
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new("glbshelf").font(theme::heading()).color(p.text).strong());
+                let fl = if self.show_folders { "Hide folders" } else { "Folders" };
+                if widgets::ghost(ui, fl).on_hover_text("Folders, AI tags and where the library is").clicked() {
+                    self.show_folders = !self.show_folders;
+                }
                 ui.add_space(8.0);
                 let w = (ui.available_width() - 290.0).max(200.0);
-                let r = widgets::field(ui, &mut self.query, "search  kerfur animated  game:abiotic -cutout  clips>10", w);
+                let r = widgets::field(ui, &mut self.query, "search  chair wood  ai:furniture -cutout  tris<5000", w);
                 if self.frame_no == 2 {
                     r.request_focus();
                 }
@@ -552,6 +795,40 @@ impl eframe::App for App {
         });
         self.refresh();
 
+        if self.job.is_some() {
+            egui::Panel::bottom("job").frame(pad(12, 4)).show(ui, |ui| {
+                let job = self.job.as_ref().unwrap();
+                let (label, done, total, line) = (job.label.clone(), job.done, job.total, job.line.clone());
+                let mut cancel = false;
+                ui.horizontal(|ui| {
+                    let w = (ui.available_width() - 90.0).max(100.0);
+                    let (rect, _) = ui.allocate_exact_size(egui::vec2(w, theme::ROW), egui::Sense::hover());
+                    let t = if total > 0 { done as f32 / total as f32 } else { 0.0 };
+                    let fill = egui::Rect::from_min_size(rect.min, egui::vec2(rect.width() * t, rect.height()));
+                    ui.painter().rect_filled(rect, 0.0, p.field);
+                    ui.painter().rect_filled(fill, 0.0, p.accent);
+                    let text = if total > 0 { format!("{label}  {done}/{total}") } else { label.clone() };
+                    let draw = |pt: &egui::Painter, c: egui::Color32| {
+                        pt.text(egui::pos2(rect.left() + 6.0, rect.center().y), egui::Align2::LEFT_CENTER, &text, theme::body(), c);
+                    };
+                    draw(ui.painter(), p.text);
+                    draw(&ui.painter().with_clip_rect(fill), p.on_accent);
+                    if widgets::button(ui, "Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+                if !line.is_empty() {
+                    ui.add(egui::Label::new(egui::RichText::new(line).color(p.muted)).truncate());
+                }
+                if cancel {
+                    if let Some(j) = &self.job {
+                        j.cancel.store(true, Ordering::Relaxed);
+                        self.status = "Cancelling…".into();
+                    }
+                }
+            });
+        }
+
         egui::Panel::bottom("status").frame(pad(12, 3)).show(ui, |ui| {
             ui.horizontal(|ui| {
                 let col = if self.status.starts_with('√') {
@@ -563,10 +840,17 @@ impl eframe::App for App {
                 };
                 ui.label(egui::RichText::new(&self.status).color(col));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(egui::RichText::new(self.root.display().to_string()).color(p.muted));
+                    let total: i64 = self.roots.iter().map(|r| r.models).sum();
+                    ui.label(egui::RichText::new(format!("{} folders · {total} models", self.roots.len())).color(p.muted));
                 });
             });
         });
+
+        if self.show_folders {
+            egui::Panel::left("folders").resizable(true).default_size(270.0).min_size(220.0).frame(pad(12, 12)).show(ui, |ui| {
+                self.folders_panel(ui, &p);
+            });
+        }
 
         egui::Panel::right("detail").resizable(true).default_size(380.0).min_size(300.0).frame(pad(12, 12)).show(ui, |ui| {
             let Some(d) = self.detail.take() else {
@@ -585,7 +869,7 @@ impl eframe::App for App {
                 }
                 ui.add_space(4.0);
                 ui.label(egui::RichText::new(&d.name).font(theme::heading()).color(p.text).strong());
-                ui.add(egui::Label::new(egui::RichText::new(&d.rel).color(p.muted)).wrap());
+                ui.add(egui::Label::new(egui::RichText::new(&d.path).color(p.muted)).wrap());
                 if let Some(e) = &d.error {
                     ui.add(egui::Label::new(egui::RichText::new(format!("Can't read this file: {e}")).color(p.error)).wrap());
                 }
@@ -593,7 +877,7 @@ impl eframe::App for App {
                 ui.horizontal_wrapped(|ui| {
                     let main = if self.f3d.is_some() { ("Open in F3D", Action::F3d) } else { ("Open", Action::Open) };
                     if widgets::primary(ui, main.0).on_hover_text("Double-clicking a thumbnail does the same").clicked() {
-                        pending = Some((d.rel.clone(), main.1));
+                        pending = Some((d.path.clone(), main.1));
                     }
                     let mut acts = vec![("Show in Explorer", Action::Reveal), ("Copy path", Action::CopyPath), ("Copy file", Action::CopyFile)];
                     if self.f3d.is_some() {
@@ -601,7 +885,7 @@ impl eframe::App for App {
                     }
                     for (label, a) in acts {
                         if widgets::button(ui, label).clicked() {
-                            pending = Some((d.rel.clone(), a));
+                            pending = Some((d.path.clone(), a));
                         }
                     }
                 });
@@ -707,7 +991,18 @@ impl eframe::App for App {
             if let Some(y) = target {
                 area = area.vertical_scroll_offset(y);
             }
-            if self.hits.is_empty() {
+            if self.roots.is_empty() {
+                ui.add_space(40.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(egui::RichText::new("No folders yet.").font(theme::heading()).color(p.text));
+                    ui.add_space(6.0);
+                    if widgets::primary(ui, "Add folder…").clicked() {
+                        self.pick_folder();
+                    }
+                    ui.add_space(6.0);
+                    ui.label(egui::RichText::new("or drop a folder with .glb models on this window").color(p.muted));
+                });
+            } else if self.hits.is_empty() && self.job.is_none() {
                 ui.label(egui::RichText::new("Nothing matches. Remove a filter or check the spelling.").color(p.muted));
             }
             let out = area.show_rows(ui, row_h, rows, |ui, range| {
@@ -746,7 +1041,7 @@ impl eframe::App for App {
                                 theme::body(),
                                 fg,
                             );
-                            let resp = resp.on_hover_text(&h.rel);
+                            let resp = resp.on_hover_text(&h.path);
                             if resp.clicked() {
                                 clicked = Some((h.id, false));
                             }
@@ -755,7 +1050,7 @@ impl eframe::App for App {
                             }
                             if resp.drag_started_by(egui::PointerButton::Primary) {
                                 let small = h.thumb.as_ref().map(|t| self.thumbs.join(format!("{t}.s.jpg")));
-                                drag_out = Some((self.abs(&h.rel), small));
+                                drag_out = Some((PathBuf::from(&h.path), small));
                             }
                             resp.context_menu(|ui| {
                                 ui.spacing_mut().item_spacing.y = 0.0;
@@ -764,7 +1059,7 @@ impl eframe::App for App {
                                         continue;
                                     }
                                     if widgets::menu_row(ui, false, label, "", 170.0).clicked() {
-                                        pending = Some((h.rel.clone(), a));
+                                        pending = Some((h.path.clone(), a));
                                         ui.close();
                                     }
                                 }
@@ -781,7 +1076,7 @@ impl eframe::App for App {
             if let Some((id, open)) = clicked {
                 self.select(id);
                 if open {
-                    let rel = self.hits.iter().find(|h| h.id == id).map(|h| h.rel.clone()).unwrap_or_default();
+                    let rel = self.hits.iter().find(|h| h.id == id).map(|h| h.path.clone()).unwrap_or_default();
                     let a = if self.f3d.is_some() { Action::F3d } else { Action::Open };
                     pending = Some((rel, a));
                 }
@@ -791,6 +1086,60 @@ impl eframe::App for App {
         if let Some((rel, a)) = pending {
             self.act(&rel, a);
         }
+
+        // folders dropped on the window
+        let (hovering, dropped) = ctx.input(|i| (!i.raw.hovered_files.is_empty(), i.raw.dropped_files.clone()));
+        if hovering {
+            let screen = ctx.content_rect();
+            let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("drop")));
+            let shade = if ctx.theme() == egui::Theme::Dark { egui::Color32::from_black_alpha(200) } else { egui::Color32::from_white_alpha(210) };
+            painter.rect_filled(screen, 0.0, shade);
+            painter.text(screen.center(), egui::Align2::CENTER_CENTER, "Drop a folder to add it", theme::heading(), p.text);
+        }
+        for f in dropped {
+            let path = f.path().to_path_buf();
+            if path.is_dir() {
+                self.add_folder(&path);
+            } else if !path.as_os_str().is_empty() {
+                self.status = "Drop a folder, not a file.".into();
+            }
+        }
+
+        if self.confirm_ai {
+            let mut open = true;
+            let mut go = false;
+            egui::Window::new("Set up AI tags")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .open(&mut open)
+                .show(&ctx, |ui| {
+                    ui.set_max_width(460.0);
+                    ui.label(format!(
+                        "This downloads PyTorch and an image model, {}, into {}. It needs Python 3.10 or newer.",
+                        ai::DOWNLOAD,
+                        self.lib.ai_dir().display()
+                    ));
+                    ui.label(egui::RichText::new("With an NVIDIA graphics card, 10,000 models take a few minutes. Without one it is much slower.").color(p.muted));
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if widgets::primary(ui, "Set up").clicked() {
+                            go = true;
+                        }
+                        if widgets::button(ui, "Cancel").clicked() {
+                            self.confirm_ai = false;
+                        }
+                    });
+                });
+            if go {
+                self.confirm_ai = false;
+                self.start_job(JobKind::SetupAi);
+            }
+            if !open {
+                self.confirm_ai = false;
+            }
+        }
+        self.pump_job(&ctx);
         if let Some((path, img)) = drag_out {
             self.drag_out(frame, path, img);
         }

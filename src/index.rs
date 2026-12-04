@@ -1,15 +1,64 @@
-//! Scan a folder of .glb files, render thumbnails, derive tags, write the database.
-use crate::{db, model, render::Renderer, tags};
+//! The library (where the index lives), folder scanning and thumbnail rendering, run as a cancellable job
+//! that reports progress through events (printed by the CLI, shown as a progress bar by the window).
+use crate::{ai, db, model, render::Renderer, tags};
 use anyhow::Result;
 use rayon::prelude::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-pub const BG: [u8; 3] = [46, 48, 54];
+/// Thumbnail background (close to the window's dark background).
+pub const BG: [u8; 3] = [30, 30, 30];
 pub const THUMB: u32 = 512;
 pub const SMALL: u32 = 192;
+
+/// Where the index, thumbnails and AI tagger live: `--library DIR`, else `GLBSHELF_HOME`, else `%LOCALAPPDATA%\glbshelf`.
+#[derive(Clone)]
+pub struct Library {
+    pub dir: PathBuf,
+}
+
+impl Library {
+    pub fn locate(over: Option<PathBuf>) -> Library {
+        let dir = over
+            .or_else(|| std::env::var_os("GLBSHELF_HOME").map(PathBuf::from))
+            .or_else(|| std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("glbshelf")))
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default().join(".glbshelf"));
+        Library { dir }
+    }
+    pub fn db(&self) -> PathBuf {
+        self.dir.join("shelf.db")
+    }
+    pub fn thumbs(&self) -> PathBuf {
+        self.dir.join("thumbs")
+    }
+    pub fn ai_dir(&self) -> PathBuf {
+        self.dir.join("ai")
+    }
+    pub fn open(&self) -> Result<rusqlite::Connection> {
+        std::fs::create_dir_all(self.thumbs())?;
+        db::open(&self.db())
+    }
+}
+
+/// Absolute, clean form of a folder path as stored in the index.
+pub fn norm_dir(p: &Path) -> Result<String> {
+    let p = dunce::canonicalize(p).map_err(|e| anyhow::anyhow!("{}: {e}", p.display()))?;
+    if !p.is_dir() {
+        anyhow::bail!("{} is not a folder", p.display());
+    }
+    Ok(p.to_string_lossy().to_string())
+}
+
+pub enum Event {
+    /// a line of news ("Scanning D:\models", "pip: Downloading torch...")
+    Status(String),
+    /// progress of the current step
+    Progress { label: String, done: usize, total: usize },
+    /// the index changed: the window re-runs its search
+    Changed,
+}
 
 pub struct Opts {
     pub force: bool,
@@ -18,169 +67,214 @@ pub struct Opts {
     pub threads: usize,
     /// None = keep the filter used last time (default point)
     pub filter: Option<String>,
-    /// run classify/classify.py afterwards (if its venv exists)
+    /// run the AI tagger afterwards (if it is set up)
     pub ai: bool,
 }
 
-pub fn data_dir(root: &Path) -> PathBuf {
-    root.join(".glbshelf")
+impl Default for Opts {
+    fn default() -> Self {
+        Opts { force: false, only: None, limit: None, threads: 6, filter: None, ai: true }
+    }
 }
 
-/// Thumbnail file names are a hash of the relative path, so renames re-render and nothing collides.
-pub fn thumb_name(rel: &str) -> String {
+/// Thumbnail file names are a hash of the full path, so nothing collides.
+pub fn thumb_name(path: &str) -> String {
     let mut h: u64 = 0xcbf29ce484222325;
-    for b in rel.to_lowercase().bytes() {
+    for b in path.to_lowercase().bytes() {
         h ^= b as u64;
         h = h.wrapping_mul(0x100000001b3);
     }
     format!("{h:016x}")
 }
 
-struct Done {
+pub fn delete_thumbs(lib: &Library, names: &[String]) {
+    let dir = lib.thumbs();
+    for n in names {
+        let _ = std::fs::remove_file(dir.join(format!("{n}.jpg")));
+        let _ = std::fs::remove_file(dir.join(format!("{n}.s.jpg")));
+    }
+}
+
+struct Todo {
+    path: String,
     rel: String,
+    root_id: i64,
+    root_name: String,
+    flip: bool,
     bytes: u64,
     mtime: i64,
+}
+
+struct Done {
+    todo: usize,
     result: Result<(model::Model, Vec<&'static str>), String>,
 }
 
-pub fn run(root: &Path, o: Opts) -> Result<()> {
-    let dd = data_dir(root);
-    let thumbs = dd.join("thumbs");
-    std::fs::create_dir_all(&thumbs)?;
-    let mut conn = db::open(&dd.join("shelf.db"))?;
+/// Scan every folder, render what is new or changed, then run the AI tagger. Returns a one-line summary.
+pub fn run(lib: &Library, o: &Opts, sink: &dyn Fn(Event), cancel: &AtomicBool) -> Result<String> {
+    let mut conn = lib.open()?;
     // Texture filtering used for the thumbnails; changing it re-renders everything.
-    let filter_file = dd.join("filter.txt");
+    let filter_file = lib.dir.join("filter.txt");
     let last = std::fs::read_to_string(&filter_file).ok().map(|s| s.trim().to_string());
     let filter = o.filter.clone().or(last.clone()).unwrap_or_else(|| "point".into());
     if filter != "point" && filter != "linear" {
         anyhow::bail!("--filter must be point or linear");
     }
     let point = filter == "point";
-    let force = o.force || last.as_deref().unwrap_or("linear") != filter;
-    if force && !o.force {
-        println!("texture filter is now {filter}: re-rendering all thumbnails");
-    }
-    if o.only.is_none() && o.limit.is_none() {
+    let full = o.only.is_none() && o.limit.is_none();
+    let force = o.force || last.as_ref().is_some_and(|l| *l != filter);
+    if full {
         // only a full run makes every thumbnail use this filter
         std::fs::write(&filter_file, &filter)?;
     }
 
-    let mut files: Vec<(String, PathBuf, u64, i64)> = Vec::new();
-    for e in walkdir::WalkDir::new(root).into_iter().filter_entry(|e| e.file_name() != ".glbshelf").flatten() {
-        let p = e.path();
-        if !e.file_type().is_file() || !p.extension().is_some_and(|x| x.eq_ignore_ascii_case("glb")) {
+    let roots = db::roots(&conn)?;
+    if roots.is_empty() {
+        return Ok("No folders yet. Add one with `glbshelf add <folder>` or in the window.".into());
+    }
+    let mut todo: Vec<Todo> = Vec::new();
+    let mut removed = 0;
+    let mut up_to_date = 0;
+    for r in &roots {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok("Cancelled".into());
+        }
+        let root = PathBuf::from(&r.path);
+        if !root.is_dir() {
+            sink(Event::Status(format!("Folder not found, skipped: {}", r.path)));
             continue;
         }
-        let rel = p.strip_prefix(root)?.to_string_lossy().replace('\\', "/");
-        let md = e.metadata()?;
-        let mtime = md.modified()?.duration_since(std::time::UNIX_EPOCH)?.as_secs() as i64;
-        files.push((rel, p.to_path_buf(), md.len(), mtime));
-    }
-    files.sort();
-    let present: HashSet<String> = files.iter().map(|f| f.0.clone()).collect();
-    if o.only.is_none() && o.limit.is_none() {
-        let n = db::remove_missing(&conn, &present)?;
-        if n > 0 {
-            println!("removed {n} models that no longer exist");
+        sink(Event::Status(format!("Looking for models in {}", r.path)));
+        let root_name = root.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+        let mut files: Vec<Todo> = Vec::new();
+        for e in walkdir::WalkDir::new(&root).into_iter().filter_entry(|e| e.file_name() != ".glbshelf").flatten() {
+            let p = e.path();
+            if !e.file_type().is_file() || !p.extension().is_some_and(|x| x.eq_ignore_ascii_case("glb")) {
+                continue;
+            }
+            let Ok(md) = e.metadata() else { continue };
+            let mtime = md.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64).unwrap_or(0);
+            let rel = p.strip_prefix(&root).unwrap_or(p).to_string_lossy().replace('\\', "/");
+            files.push(Todo {
+                path: p.to_string_lossy().to_string(),
+                rel,
+                root_id: r.id,
+                root_name: root_name.clone(),
+                flip: r.flip,
+                bytes: md.len(),
+                mtime,
+            });
+        }
+        if full {
+            let present: HashSet<String> = files.iter().map(|f| f.path.clone()).collect();
+            let gone = db::remove_missing(&conn, r.id, &present)?;
+            removed += gone.len();
+            delete_thumbs(lib, &gone);
+        }
+        let known = db::known(&conn, r.id)?;
+        for f in files {
+            if o.only.as_ref().is_some_and(|s| !f.rel.to_lowercase().contains(&s.to_lowercase())) {
+                continue;
+            }
+            if !force && known.get(&f.path) == Some(&(f.bytes as i64, f.mtime, f.flip)) {
+                up_to_date += 1;
+                continue;
+            }
+            todo.push(f);
         }
     }
-    let known = db::known(&conn)?;
-    let mut todo: Vec<_> = files
-        .into_iter()
-        .filter(|(rel, _, _, _)| o.only.as_ref().is_none_or(|s| rel.to_lowercase().contains(&s.to_lowercase())))
-        .filter(|(rel, _, b, m)| force || known.get(rel) != Some(&(*b as i64, *m)))
-        .collect();
+    todo.sort_by(|a, b| a.path.cmp(&b.path));
     if let Some(l) = o.limit {
         todo.truncate(l);
     }
-    println!("{} files to index ({} already up to date)", todo.len(), known.len());
-    if todo.is_empty() {
-        return Ok(());
+    if removed > 0 {
+        sink(Event::Changed);
     }
-    render_all(root, &o, &mut conn, todo, point, &thumbs)?;
-    if o.ai {
-        classify(root)?;
+    sink(Event::Status(format!("{} models to render, {up_to_date} up to date", todo.len())));
+    let (mut rendered, mut errors) = (0, 0);
+    if !todo.is_empty() {
+        (rendered, errors) = render_all(lib, o, &mut conn, &todo, point, sink, cancel)?;
     }
-    Ok(())
-}
-
-/// Run the AI tagger (tools/glbshelf/classify) for new thumbnails, if it is installed.
-pub fn classify(root: &Path) -> Result<()> {
-    let exe = std::env::current_exe()?;
-    // <glbshelf>/target/release/glbshelf.exe -> <glbshelf>/classify
-    let Some(dir) = exe.ancestors().nth(3).map(|p| p.join("classify")) else { return Ok(()) };
-    let py = dir.join(r".venv\Scripts\python.exe");
-    if !py.is_file() {
-        println!("AI tags: skipped ({} not found)", py.display());
-        return Ok(());
+    let mut summary = format!("√ {rendered} rendered, {up_to_date} up to date");
+    if errors > 0 {
+        summary += &format!(", {errors} could not be read");
     }
-    println!("AI tags: running classifier");
-    let st = std::process::Command::new(py).arg("-I").arg(dir.join("classify.py")).arg("--root").arg(root).status()?;
-    if !st.success() {
-        anyhow::bail!("classifier failed ({st})");
+    if removed > 0 {
+        summary += &format!(", {removed} removed");
     }
-    Ok(())
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(format!("Cancelled after {rendered} models"));
+    }
+    if o.ai && ai::installed(lib) {
+        ai::classify(lib, sink, cancel)?;
+        summary += ", AI tags updated";
+    }
+    Ok(summary)
 }
 
 fn render_all(
-    root: &Path,
+    lib: &Library,
     o: &Opts,
     conn: &mut rusqlite::Connection,
-    todo: Vec<(String, PathBuf, u64, i64)>,
+    todo: &[Todo],
     point: bool,
-    thumbs: &Path,
-) -> Result<()> {
-
-    let items = crate::items::load(root);
-    println!("item names: {} meshes have a game-data name", items.len());
+    sink: &dyn Fn(Event),
+    cancel: &AtomicBool,
+) -> Result<(usize, usize)> {
+    let items = crate::items::load(&lib.dir);
     let renderer = Renderer::new(THUMB, point)?;
-    println!("GPU: {}", renderer.adapter_name);
-
+    sink(Event::Status(format!("Rendering on {}", renderer.adapter_name)));
+    let thumbs = lib.thumbs();
     let (tx, rx) = std::sync::mpsc::sync_channel::<Done>(16);
-    let counter = AtomicUsize::new(0);
     let total = todo.len();
     let t0 = Instant::now();
-    let pool = rayon::ThreadPoolBuilder::new().num_threads(o.threads).build()?;
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(o.threads.max(1)).build()?;
 
-    std::thread::scope(|s| -> Result<()> {
+    std::thread::scope(|s| -> Result<(usize, usize)> {
         let thumbs = &thumbs;
         let renderer = &renderer;
         s.spawn(move || {
             pool.install(|| {
-                todo.par_iter().for_each_with(tx, |tx, (rel, path, bytes, mtime)| {
+                (0..todo.len()).into_par_iter().for_each_with(tx, |tx, i| {
+                    if cancel.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let t = &todo[i];
                     let result = (|| -> Result<_> {
-                        let m = model::load(path, 512, point)?;
-                        let shot = renderer.render(&m)?;
+                        let m = model::load(Path::new(&t.path), 512, point)?;
+                        let shot = renderer.render(&m, t.flip)?;
                         let colors = tags::colors(&shot.rgba);
-                        save_thumbs(&shot.rgba, shot.size, &thumbs.join(thumb_name(rel)))?;
+                        save_thumbs(&shot.rgba, shot.size, &thumbs.join(thumb_name(&t.path)))?;
                         Ok((m, colors))
                     })()
                     .map_err(|e| format!("{e:#}"));
-                    let _ = tx.send(Done { rel: rel.clone(), bytes: *bytes, mtime: *mtime, result });
+                    let _ = tx.send(Done { todo: i, result });
                 });
             });
         });
 
-        let mut errors = 0;
+        let (mut n, mut errors) = (0, 0);
         let mut batch = conn.transaction()?;
         for d in rx {
-            let n = counter.fetch_add(1, Ordering::Relaxed) + 1;
-            let game = d.rel.split('/').next().unwrap_or("").to_string();
-            let name = d.rel.rsplit('/').next().unwrap_or("").trim_end_matches(".glb").to_string();
+            n += 1;
+            let t = &todo[d.todo];
+            let name = t.rel.rsplit('/').next().unwrap_or("").trim_end_matches(".glb").trim_end_matches(".GLB").to_string();
             match &d.result {
                 Ok((m, colors)) => {
                     let it = m.source_asset.as_ref().and_then(|s| items.get(&s.to_lowercase())).cloned().unwrap_or_default();
-                    let tg = tags::derive(&d.rel, m, colors, &it);
+                    let tg = tags::derive(&t.rel, &t.root_name, m, colors, &it);
                     let dims = m.bbox_max - m.bbox_min;
-                    let thumb = thumb_name(&d.rel);
+                    let thumb = thumb_name(&t.path);
                     db::upsert(
                         &batch,
                         &db::Record {
-                            rel: &d.rel,
-                            game: &game,
+                            path: &t.path,
+                            root_id: t.root_id,
+                            rel: &t.rel,
                             name: &name,
-                            bytes: d.bytes,
-                            mtime: d.mtime,
+                            bytes: t.bytes,
+                            mtime: t.mtime,
+                            flip: t.flip,
                             verts: m.vertex_count,
                             tris: m.triangle_count,
                             bones: m.bones,
@@ -197,32 +291,36 @@ fn render_all(
                 }
                 Err(e) => {
                     errors += 1;
-                    eprintln!("ERROR {}: {e}", d.rel);
-                    let tg = vec![(format!("game:{game}"), "auto"), ("error".to_string(), "auto")];
+                    sink(Event::Status(format!("Can't read {}: {e}", t.path)));
+                    let tg = tags::derive_error(&t.rel, &t.root_name);
                     db::upsert(
                         &batch,
                         &db::Record {
-                            rel: &d.rel, game: &game, name: &name, bytes: d.bytes, mtime: 0, verts: 0, tris: 0, bones: 0,
-                            clips: &[], rigged: false, dims: [0.0; 3], thumb: None, error: Some(e), source: None, tags: &tg, text: "",
+                            path: &t.path, root_id: t.root_id, rel: &t.rel, name: &name, bytes: t.bytes, mtime: 0, flip: t.flip,
+                            verts: 0, tris: 0, bones: 0, clips: &[], rigged: false, dims: [0.0; 3], thumb: None, error: Some(e),
+                            source: None, tags: &tg, text: "",
                         },
                     )?;
                 }
             }
-            if n % 200 == 0 || n == total {
+            if n % 25 == 0 || n == total {
+                let rate = n as f32 / t0.elapsed().as_secs_f32().max(0.001);
+                sink(Event::Progress { label: format!("Rendering · {rate:.0}/s"), done: n, total });
+            }
+            if n % 200 == 0 {
                 batch.commit()?;
                 batch = conn.transaction()?;
-                let el = t0.elapsed().as_secs_f32();
-                println!("{n}/{total}  {:.1} files/s  errors {errors}  eta {:.0}s", n as f32 / el, (total - n) as f32 * el / n as f32);
+                sink(Event::Changed);
             }
         }
         batch.commit()?;
-        Ok(())
-    })?;
-    Ok(())
+        sink(Event::Changed);
+        Ok((n, errors))
+    })
 }
 
 fn save_thumbs(rgba: &[u8], size: u32, base: &Path) -> Result<()> {
-    // Composite on the background colour; JPEG keeps 8k thumbnails small.
+    // Composite on the background colour; JPEG keeps thousands of thumbnails small.
     let mut rgb = image::RgbImage::new(size, size);
     for (i, px) in rgba.chunks_exact(4).enumerate() {
         let a = px[3] as u32;
@@ -239,6 +337,3 @@ fn save_thumbs(rgba: &[u8], size: u32, base: &Path) -> Result<()> {
     save(&small, base.with_extension("s.jpg"))?;
     Ok(())
 }
-
-#[allow(dead_code)]
-pub type Items = HashMap<String, Vec<String>>;

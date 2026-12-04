@@ -206,10 +206,11 @@ impl Renderer {
         t.create_view(&Default::default())
     }
 
-    pub fn render(&self, m: &Model) -> Result<Shot> {
+    /// `flip`: the model faces -Z (Unreal exports) instead of glTF's +Z, so look at it from the other side.
+    pub fn render(&self, m: &Model, flip: bool) -> Result<Shot> {
         let d = &self.device;
         let size = self.size;
-        let (view_proj, view_dir, light) = fit_camera(m);
+        let (view_proj, view_dir, light) = fit_camera(m, flip);
 
         let frame_buf = d.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: None,
@@ -382,11 +383,13 @@ impl Renderer {
     }
 }
 
-/// Orthographic 3/4 view fitted tightly to the vertices. UE characters face +Y, which is glTF -Z.
-fn fit_camera(m: &Model) -> (Mat4, Vec3, Vec3) {
+/// Orthographic 3/4 front view fitted tightly to the vertices. glTF models face +Z;
+/// Unreal exports face -Z (UE +Y), which `flip` handles.
+fn fit_camera(m: &Model, flip: bool) -> (Mat4, Vec3, Vec3) {
     let c = (m.bbox_min + m.bbox_max) * 0.5;
     let r = ((m.bbox_max - m.bbox_min).length() * 0.5).max(1e-4);
-    let dir = Vec3::new(0.55, 0.42, -0.72).normalize(); // from target towards camera
+    // from target towards camera: front-left, a bit above
+    let dir = if flip { Vec3::new(0.55, 0.42, -0.72) } else { Vec3::new(-0.55, 0.42, 0.72) }.normalize();
     let eye = c + dir * r * 3.0;
     let view = look_at_rh(eye, c, Vec3::Y);
     let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));

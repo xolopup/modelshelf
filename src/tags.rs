@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 /// Words that say nothing about the model.
 const STOP: &[&str] = &[
-    "content", "meshes", "mesh", "models", "model", "sm", "sk", "skm", "mi", "bp", "abioticfactor", "votv", "engine",
+    "content", "meshes", "mesh", "models", "model", "sm", "sk", "skm", "mi", "bp", "engine",
     "the", "of", "and", "new", "old", "final", "ue", "geo", "obj", "fbx", "low", "lp", "hp", "copy", "art", "assets",
 ];
 
@@ -110,7 +110,17 @@ pub struct Tagged {
     pub text: String,
 }
 
-pub fn derive(rel: &str, m: &Model, colors: &[&str], items: &[String]) -> Tagged {
+/// Tags for a file that could not be read.
+pub fn derive_error(rel: &str, root_name: &str) -> Vec<(String, &'static str)> {
+    let mut v = vec![(format!("root:{root_name}"), "auto"), ("error".to_string(), "auto")];
+    if let Some((first, _)) = rel.split_once('/') {
+        v.push((format!("folder:{}", first.to_lowercase()), "auto"));
+    }
+    v
+}
+
+/// `rel`: path inside the added folder (forward slashes), `root_name`: that folder's name.
+pub fn derive(rel: &str, root_name: &str, m: &Model, colors: &[&str], items: &[String]) -> Tagged {
     let mut tags: Vec<(String, &'static str)> = Vec::new();
     let mut seen = BTreeSet::new();
     let mut add = |t: String, src: &'static str, tags: &mut Vec<(String, &'static str)>| {
@@ -119,12 +129,15 @@ pub fn derive(rel: &str, m: &Model, colors: &[&str], items: &[String]) -> Tagged
         }
     };
     let parts: Vec<&str> = rel.split(['/', '\\']).collect();
-    let game = parts.first().copied().unwrap_or("");
-    add(format!("game:{game}"), "auto", &mut tags);
-    let name = parts.last().copied().unwrap_or("").trim_end_matches(".glb");
+    add(format!("root:{root_name}"), "auto", &mut tags);
+    if parts.len() > 1 {
+        add(format!("folder:{}", parts[0].to_lowercase()), "auto", &mut tags);
+    }
+    let name = parts.last().copied().unwrap_or("");
+    let name = name.strip_suffix(".glb").or_else(|| name.strip_suffix(".GLB")).unwrap_or(name);
 
-    // Folder words after the Content folder (or after the game folder for Engine/...).
-    let start = parts.iter().position(|p| p.eq_ignore_ascii_case("content")).map(|i| i + 1).unwrap_or(1);
+    // Folder words (after an Unreal "Content" folder if there is one).
+    let start = parts.iter().position(|p| p.eq_ignore_ascii_case("content")).map(|i| i + 1).unwrap_or(0);
     for dir in parts.iter().take(parts.len().saturating_sub(1)).skip(start) {
         for w in words(dir) {
             add(w, "path", &mut tags);
@@ -133,7 +146,7 @@ pub fn derive(rel: &str, m: &Model, colors: &[&str], items: &[String]) -> Tagged
     for w in words(name) {
         add(w, "name", &mut tags);
     }
-    if parts.get(1).is_some_and(|p| p.eq_ignore_ascii_case("engine")) {
+    if parts.iter().take(2).any(|p| p.eq_ignore_ascii_case("engine")) {
         add("engine".into(), "auto", &mut tags);
     }
 
@@ -214,7 +227,7 @@ mod t {
     #[test]
     fn split() {
         assert_eq!(words("SK_NPC_Hopper"), vec!["npc", "hopper"]);
-        assert_eq!(words("kerfurOmegaV1"), vec!["kerfur", "omega", "v1"]);
+        assert_eq!(words("chairOfficeV1"), vec!["chair", "office", "v1"]);
         assert_eq!(words("baseV2Geometry_1"), vec!["base", "v2", "geometry"]);
         assert_eq!(words("SM_Door_LOD0"), vec!["door", "lod0"]);
     }
