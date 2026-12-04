@@ -1,5 +1,6 @@
 //! SQLite storage: folders (roots), models, tags (auto + user + ai), full-text search, and the query parser.
-//! Models are keyed by their absolute path, so user and AI tags survive re-indexing.
+//! A model is all files with the same name in one folder (chair.fbx + chair.glb); its key is that path
+//! without the extension, lower case. User and AI tags are keyed by it, so they survive re-indexing.
 use anyhow::Result;
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
 use std::path::Path;
@@ -10,23 +11,48 @@ pub fn open(path: &Path) -> Result<Connection> {
     }
     let c = Connection::open(path)?;
     c.busy_timeout(std::time::Duration::from_secs(10))?;
+    c.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;")?;
+    // Version 2: one row per model name with all its formats. Older indexes keep their folders, the rest is rebuilt.
+    let version: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version < SCHEMA {
+        c.execute_batch(
+            "DROP TABLE IF EXISTS tags; DROP TABLE IF EXISTS fts; DROP TABLE IF EXISTS models;
+             DROP TABLE IF EXISTS ai_tags; DROP TABLE IF EXISTS ai_embed;",
+        )?;
+        let old_user: Vec<(String, String)> = c
+            .prepare("SELECT path, tag FROM user_tags")
+            .and_then(|mut st| st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect())
+            .unwrap_or_default();
+        c.execute_batch("DROP TABLE IF EXISTS user_tags;")?;
+        c.execute_batch("CREATE TABLE user_tags(key TEXT NOT NULL, tag TEXT NOT NULL, PRIMARY KEY(key, tag));")?;
+        for (p, t) in old_user {
+            c.execute("INSERT OR IGNORE INTO user_tags(key, tag) VALUES(?1, ?2)", params![model_key(Path::new(&p)), t])?;
+        }
+        c.execute_batch(&format!("PRAGMA user_version = {SCHEMA};"))?;
+    }
     c.execute_batch(
-        "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;
-        CREATE TABLE IF NOT EXISTS roots(id INTEGER PRIMARY KEY, path TEXT UNIQUE NOT NULL, flip INTEGER NOT NULL DEFAULT 0, added INTEGER);
+        "CREATE TABLE IF NOT EXISTS roots(id INTEGER PRIMARY KEY, path TEXT UNIQUE NOT NULL, flip INTEGER NOT NULL DEFAULT 0, added INTEGER);
         CREATE TABLE IF NOT EXISTS models(
-            id INTEGER PRIMARY KEY, path TEXT UNIQUE NOT NULL, root_id INTEGER NOT NULL REFERENCES roots(id) ON DELETE CASCADE,
-            rel TEXT, name TEXT, bytes INTEGER, mtime INTEGER, flip INTEGER,
+            id INTEGER PRIMARY KEY, key TEXT UNIQUE NOT NULL, path TEXT NOT NULL, root_id INTEGER NOT NULL REFERENCES roots(id) ON DELETE CASCADE,
+            rel TEXT, name TEXT, format TEXT, files TEXT, sig TEXT, bytes INTEGER, mtime INTEGER, flip INTEGER,
             verts INTEGER, tris INTEGER, bones INTEGER, clips INTEGER, rigged INTEGER,
             width REAL, height REAL, depth REAL, thumb TEXT, error TEXT, source TEXT, clip_names TEXT, text TEXT);
         CREATE INDEX IF NOT EXISTS models_root ON models(root_id);
         CREATE TABLE IF NOT EXISTS tags(model_id INTEGER NOT NULL REFERENCES models(id) ON DELETE CASCADE,
             tag TEXT NOT NULL, source TEXT NOT NULL, PRIMARY KEY(model_id, tag));
         CREATE INDEX IF NOT EXISTS tags_tag ON tags(tag);
-        CREATE TABLE IF NOT EXISTS user_tags(path TEXT NOT NULL, tag TEXT NOT NULL, PRIMARY KEY(path, tag));
-        CREATE TABLE IF NOT EXISTS ai_tags(path TEXT NOT NULL, tag TEXT NOT NULL, score REAL, PRIMARY KEY(path, tag));
+        CREATE TABLE IF NOT EXISTS user_tags(key TEXT NOT NULL, tag TEXT NOT NULL, PRIMARY KEY(key, tag));
+        CREATE TABLE IF NOT EXISTS ai_tags(key TEXT NOT NULL, tag TEXT NOT NULL, score REAL, PRIMARY KEY(key, tag));
         CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(name, tags, text, tokenize=\"unicode61 remove_diacritics 2\");",
     )?;
     Ok(c)
+}
+
+const SCHEMA: i64 = 2;
+
+/// A model's identity: its path without the extension, lower case (chair.fbx and chair.glb share it).
+pub fn model_key(path: &Path) -> String {
+    path.with_extension("").to_string_lossy().to_lowercase()
 }
 
 // ---------------------------------------------------------------- folders
@@ -77,7 +103,14 @@ pub fn remove_root(c: &Connection, id: i64) -> Result<Vec<String>> {
 // ---------------------------------------------------------------- models
 
 pub struct Record<'a> {
+    pub key: &'a str,
+    /// the file shown (the richest of the model's files)
     pub path: &'a str,
+    pub format: &'a str,
+    /// every file of the model: (path, bytes)
+    pub files: &'a [(String, u64)],
+    /// fingerprint of all files (paths, sizes, times) to spot changes
+    pub sig: &'a str,
     pub root_id: i64,
     pub rel: &'a str,
     pub name: &'a str,
@@ -99,19 +132,21 @@ pub struct Record<'a> {
 
 pub fn upsert(c: &Connection, r: &Record) -> Result<()> {
     c.execute(
-        "INSERT INTO models(path,root_id,rel,name,bytes,mtime,flip,verts,tris,bones,clips,rigged,width,height,depth,thumb,error,source,clip_names,text)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)
-         ON CONFLICT(path) DO UPDATE SET root_id=excluded.root_id,rel=excluded.rel,name=excluded.name,bytes=excluded.bytes,
+        "INSERT INTO models(path,root_id,rel,name,bytes,mtime,flip,verts,tris,bones,clips,rigged,width,height,depth,thumb,error,source,clip_names,text,key,format,files,sig)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24)
+         ON CONFLICT(key) DO UPDATE SET path=excluded.path,format=excluded.format,files=excluded.files,sig=excluded.sig,
+           root_id=excluded.root_id,rel=excluded.rel,name=excluded.name,bytes=excluded.bytes,
            mtime=excluded.mtime,flip=excluded.flip,verts=excluded.verts,tris=excluded.tris,bones=excluded.bones,clips=excluded.clips,
            rigged=excluded.rigged,width=excluded.width,height=excluded.height,depth=excluded.depth,thumb=excluded.thumb,
            error=excluded.error,source=excluded.source,clip_names=excluded.clip_names,text=excluded.text",
         params![
             r.path, r.root_id, r.rel, r.name, r.bytes as i64, r.mtime, r.flip, r.verts as i64, r.tris as i64, r.bones as i64,
             r.clips.len() as i64, r.rigged, r.dims[0], r.dims[1], r.dims[2], r.thumb, r.error, r.source,
-            r.clips.join("\n"), r.text
+            r.clips.join("\n"), r.text, r.key, r.format,
+            r.files.iter().map(|(p, b)| format!("{p}\t{b}")).collect::<Vec<_>>().join("\n"), r.sig
         ],
     )?;
-    let id: i64 = c.query_row("SELECT id FROM models WHERE path=?1", [r.path], |x| x.get(0))?;
+    let id: i64 = c.query_row("SELECT id FROM models WHERE key=?1", [r.key], |x| x.get(0))?;
     c.execute("DELETE FROM tags WHERE model_id=?1", [id])?;
     {
         let mut ins = c.prepare_cached("INSERT OR IGNORE INTO tags(model_id,tag,source) VALUES(?1,?2,?3)")?;
@@ -120,8 +155,8 @@ pub fn upsert(c: &Connection, r: &Record) -> Result<()> {
         }
     }
     // your own tags and classifier tags are keyed by path, so they come back after a re-render
-    c.execute("INSERT OR IGNORE INTO tags(model_id,tag,source) SELECT ?1, tag, 'user' FROM user_tags WHERE path=?2", params![id, r.path])?;
-    c.execute("INSERT OR IGNORE INTO tags(model_id,tag,source) SELECT ?1, tag, 'ai' FROM ai_tags WHERE path=?2", params![id, r.path])?;
+    c.execute("INSERT OR IGNORE INTO tags(model_id,tag,source) SELECT ?1, tag, 'user' FROM user_tags WHERE key=?2", params![id, r.key])?;
+    c.execute("INSERT OR IGNORE INTO tags(model_id,tag,source) SELECT ?1, tag, 'ai' FROM ai_tags WHERE key=?2", params![id, r.key])?;
     refresh_fts(c, id)?;
     Ok(())
 }
@@ -137,17 +172,19 @@ pub fn refresh_fts(c: &Connection, id: i64) -> Result<()> {
     Ok(())
 }
 
-/// path -> (bytes, mtime, flip) of a folder's already indexed, error-free models.
-pub fn known(c: &Connection, root_id: i64) -> Result<std::collections::HashMap<String, (i64, i64, bool)>> {
-    let mut st = c.prepare("SELECT path, bytes, mtime, flip FROM models WHERE root_id=?1 AND thumb IS NOT NULL")?;
-    let rows = st.query_map([root_id], |r| Ok((r.get::<_, String>(0)?, (r.get(1)?, r.get(2)?, r.get::<_, Option<i64>>(3)?.unwrap_or(0) != 0))))?;
+/// key -> (files fingerprint, flip) of a folder's already indexed, error-free models.
+pub fn known(c: &Connection, root_id: i64) -> Result<std::collections::HashMap<String, (String, bool)>> {
+    let mut st = c.prepare("SELECT key, sig, flip FROM models WHERE root_id=?1 AND thumb IS NOT NULL")?;
+    let rows = st.query_map([root_id], |r| {
+        Ok((r.get::<_, String>(0)?, (r.get::<_, Option<String>>(1)?.unwrap_or_default(), r.get::<_, Option<i64>>(2)?.unwrap_or(0) != 0)))
+    })?;
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
-/// Drop models of a folder whose file is gone. Returns their thumbnail names.
+/// Drop models of a folder whose files are all gone. Returns their thumbnail names.
 pub fn remove_missing(c: &Connection, root_id: i64, present: &std::collections::HashSet<String>) -> Result<Vec<String>> {
     let rows: Vec<(i64, String, Option<String>)> = c
-        .prepare("SELECT id, path, thumb FROM models WHERE root_id=?1")?
+        .prepare("SELECT id, key, thumb FROM models WHERE root_id=?1")?
         .query_map([root_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect::<Result<_, _>>()?;
     let mut gone = Vec::new();
@@ -166,15 +203,15 @@ pub fn add_user_tag(c: &Connection, id: i64, tag: &str) -> Result<()> {
     if tag.is_empty() {
         return Ok(());
     }
-    let path: String = c.query_row("SELECT path FROM models WHERE id=?1", [id], |r| r.get(0))?;
-    c.execute("INSERT OR IGNORE INTO user_tags(path,tag) VALUES(?1,?2)", params![path, tag])?;
+    let key: String = c.query_row("SELECT key FROM models WHERE id=?1", [id], |r| r.get(0))?;
+    c.execute("INSERT OR IGNORE INTO user_tags(key,tag) VALUES(?1,?2)", params![key, tag])?;
     c.execute("INSERT OR REPLACE INTO tags(model_id,tag,source) VALUES(?1,?2,'user')", params![id, tag])?;
     refresh_fts(c, id)
 }
 
 pub fn remove_user_tag(c: &Connection, id: i64, tag: &str) -> Result<()> {
-    let path: String = c.query_row("SELECT path FROM models WHERE id=?1", [id], |r| r.get(0))?;
-    c.execute("DELETE FROM user_tags WHERE path=?1 AND tag=?2", params![path, tag])?;
+    let key: String = c.query_row("SELECT key FROM models WHERE id=?1", [id], |r| r.get(0))?;
+    c.execute("DELETE FROM user_tags WHERE key=?1 AND tag=?2", params![key, tag])?;
     c.execute("DELETE FROM tags WHERE model_id=?1 AND tag=?2 AND source='user'", params![id, tag])?;
     refresh_fts(c, id)
 }
@@ -189,6 +226,9 @@ pub struct Hit {
 
 pub struct Detail {
     pub path: String,
+    pub format: String,
+    /// every file of the model: (path, bytes), the shown one included
+    pub files: Vec<(String, i64)>,
     pub name: String,
     pub bytes: i64,
     pub verts: i64,
@@ -205,7 +245,7 @@ pub struct Detail {
 pub fn detail(c: &Connection, id: i64) -> Result<Option<Detail>> {
     let d = c
         .query_row(
-            "SELECT path,name,bytes,verts,tris,bones,width,height,depth,thumb,error,source,clip_names FROM models WHERE id=?1",
+            "SELECT path,name,bytes,verts,tris,bones,width,height,depth,thumb,error,source,clip_names,format,files FROM models WHERE id=?1",
             [id],
             |r| {
                 Ok(Detail {
@@ -221,6 +261,13 @@ pub fn detail(c: &Connection, id: i64) -> Result<Option<Detail>> {
                     source: r.get(11)?,
                     clip_names: r.get::<_, Option<String>>(12)?.unwrap_or_default().lines().filter(|s| !s.is_empty()).map(String::from).collect(),
                     tags: vec![],
+                    format: r.get::<_, Option<String>>(13)?.unwrap_or_default(),
+                    files: r
+                        .get::<_, Option<String>>(14)?
+                        .unwrap_or_default()
+                        .lines()
+                        .filter_map(|l| l.split_once('\t').map(|(p, b)| (p.to_string(), b.parse().unwrap_or(0))))
+                        .collect(),
                 })
             },
         )

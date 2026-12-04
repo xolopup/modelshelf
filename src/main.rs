@@ -14,22 +14,23 @@ use index::{Event, Library, Opts};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 
-const USAGE: &str = "glbshelf - thumbnails, tags and search for folders of .glb models
+const USAGE: &str = "modelshelf - thumbnails, tags and search for folders of 3D models
+  (.glb .gltf .vrm .fbx .obj .stl .ply; same-named files in different formats are one model)
 
-  glbshelf                         open the window (add folders there, or drop them on it)
-  glbshelf add DIR [--unreal]      add a folder, then render and tag what is new
+  modelshelf                         open the window (add folders there, or drop them on it)
+  modelshelf add DIR [--unreal]      add a folder, then render and tag what is new
                                    (--unreal: its models face -Z, as Unreal exports do)
-  glbshelf remove DIR              take a folder out of the index
-  glbshelf folders                 list the folders
-  glbshelf index [--force] [--only TEXT] [--limit N] [--threads N] [--filter point|linear] [--no-ai]
+  modelshelf remove DIR              take a folder out of the index
+  modelshelf folders                 list the folders
+  modelshelf index [--force] [--only TEXT] [--limit N] [--threads N] [--filter point|linear] [--no-ai]
                                    render and tag new or changed models in every folder
                                    (--filter: texture filtering in thumbnails, default point; it is
                                    remembered, and changing it re-renders everything)
-  glbshelf setup-ai                install the AI tagger (Python venv + PyTorch, about 5 GB)
-  glbshelf classify                re-run the AI tagger, e.g. after editing the word list
-  glbshelf search QUERY...         print matching file paths
+  modelshelf setup-ai                install the AI tagger (Python venv + PyTorch, about 5 GB)
+  modelshelf classify                re-run the AI tagger, e.g. after editing the word list
+  modelshelf search QUERY...         print matching file paths
 
-  --library DIR                    where the index lives (default: GLBSHELF_HOME, else %LOCALAPPDATA%\\glbshelf)
+  --library DIR                    where the index lives (default: MODELSHELF_HOME, else %LOCALAPPDATA%\\modelshelf)
 
 Query: words (prefix match), \"a phrase\", exact tags (root:models size:large color:red ai:chair),
        -exclude, numbers: clips>10 verts<5000 tris>1e5 bones>0 height>2 mb>50";
@@ -98,7 +99,7 @@ fn main() -> Result<()> {
             gui::run(lib)
         }
         "add" => {
-            let Some(dir) = rest.first() else { bail!("which folder? glbshelf add <folder>") };
+            let Some(dir) = rest.first() else { bail!("which folder? modelshelf add <folder>") };
             let path = index::norm_dir(&PathBuf::from(dir))?;
             let c = lib.open()?;
             if db::add_root(&c, &path, unreal)? {
@@ -110,11 +111,11 @@ fn main() -> Result<()> {
             Ok(())
         }
         "remove" => {
-            let Some(dir) = rest.first() else { bail!("which folder? glbshelf remove <folder>") };
+            let Some(dir) = rest.first() else { bail!("which folder? modelshelf remove <folder>") };
             let c = lib.open()?;
             let want = index::norm_dir(&PathBuf::from(dir)).unwrap_or_else(|_| dir.clone());
             let Some(r) = db::roots(&c)?.into_iter().find(|r| r.path.eq_ignore_ascii_case(&want)) else {
-                bail!("{dir} is not in the index (see `glbshelf folders`)")
+                bail!("{dir} is not in the index (see `modelshelf folders`)")
             };
             let thumbs = db::remove_root(&c, r.id)?;
             index::delete_thumbs(&lib, &thumbs);

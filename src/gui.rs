@@ -18,11 +18,11 @@ numbers: clips>10 verts<5000 tris>1e5 bones>0 height>2 width<1 mb>50";
 pub fn run(lib: Library) -> Result<()> {
     let conn = lib.open()?;
     let opts = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([1500.0, 950.0]).with_title("glbshelf"),
+        viewport: egui::ViewportBuilder::default().with_inner_size([1500.0, 950.0]).with_title("modelshelf"),
         ..Default::default()
     };
     eframe::run_native(
-        "glbshelf",
+        "modelshelf",
         opts,
         Box::new(move |cc| {
             theme::apply(&cc.egui_ctx);
@@ -265,7 +265,7 @@ impl App {
         match db::remove_root(&self.conn, id) {
             Ok(thumbs) => {
                 index::delete_thumbs(&self.lib, &thumbs);
-                self.status = "√ folder removed from glbshelf (its files are untouched)".into();
+                self.status = "√ folder removed from modelshelf (its files are untouched)".into();
             }
             Err(e) => self.status = format!("error: {e}"),
         }
@@ -278,7 +278,7 @@ impl App {
     }
 
     fn pick_folder(&mut self) {
-        if let Some(d) = rfd::FileDialog::new().set_title("Add a folder with .glb models").pick_folder() {
+        if let Some(d) = rfd::FileDialog::new().set_title("Add a folder with 3D models").pick_folder() {
             self.add_folder(&d);
         }
     }
@@ -287,7 +287,7 @@ impl App {
     fn folders_panel(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let busy = self.job.is_some();
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            widgets::section(ui, "Folders", Some("Folders with .glb models. They are checked for new and changed files when glbshelf starts and when you add one. You can also drop a folder on the window."), |ui| {
+            widgets::section(ui, "Folders", Some("Folders with 3D models (.glb, .gltf, .vrm, .fbx, .obj, .stl, .ply). They are checked for new and changed files when modelshelf starts and when you add one. You can also drop a folder on the window."), |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 let w = ui.available_width();
                 let roots = self.roots.clone();
@@ -317,7 +317,7 @@ impl App {
                                 let _ = spawn(std::process::Command::new("explorer").arg(&r.path));
                             }
                             if self.confirm_remove == Some(r.id) {
-                                if widgets::primary(ui, "Remove").on_hover_text("Takes it out of glbshelf. The files stay where they are.").clicked() {
+                                if widgets::primary(ui, "Remove").on_hover_text("Takes it out of modelshelf. The files stay where they are.").clicked() {
                                     self.remove_folder(r.id);
                                 }
                                 if widgets::ghost(ui, "Keep").clicked() {
@@ -364,7 +364,7 @@ impl App {
                     }
                 }
             });
-            widgets::section(ui, "Library", Some("Where glbshelf keeps its index, thumbnails and AI tagger. Set GLBSHELF_HOME to move it."), |ui| {
+            widgets::section(ui, "Library", Some("Where modelshelf keeps its index, thumbnails and AI tagger. Set MODELSHELF_HOME to move it."), |ui| {
                 ui.add(egui::Label::new(egui::RichText::new(self.lib.dir.display().to_string()).color(p.muted)).wrap());
                 if widgets::ghost(ui, "Open").clicked() {
                     let _ = spawn(std::process::Command::new("explorer").arg(&self.lib.dir));
@@ -634,6 +634,14 @@ fn spawn(cmd: &mut std::process::Command) -> std::io::Result<()> {
     cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map(|_| ())
 }
 
+fn fmt_size(b: i64) -> String {
+    if b >= 1 << 20 {
+        format!("{:.1} MB", b as f64 / 1048576.0)
+    } else {
+        format!("{} KB", (b + 1023) / 1024)
+    }
+}
+
 fn cursor_to_end(ctx: &egui::Context, id: egui::Id, text: &str) {
     if let Some(mut st) = egui::text_edit::TextEditState::load(ctx, id) {
         let c = egui::text::CCursor::new(text.chars().count());
@@ -720,7 +728,7 @@ impl eframe::App for App {
                 });
             }
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("glbshelf").font(theme::heading()).color(p.text).strong());
+                ui.label(egui::RichText::new("modelshelf").font(theme::heading()).color(p.text).strong());
                 let fl = if self.show_folders { "Hide folders" } else { "Folders" };
                 if widgets::ghost(ui, fl).on_hover_text("Folders, AI tags and where the library is").clicked() {
                     self.show_folders = !self.show_folders;
@@ -890,6 +898,41 @@ impl eframe::App for App {
                     }
                 });
                 ui.add_space(theme::SECTION);
+                let files_tip = "Every file of this model: same name, different format. The one marked shown is the richest (animations, skeleton, textures). Drag any of them out, or right-click for more.";
+                widgets::section(ui, "Files", Some(files_tip), |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    let w = ui.available_width();
+                    let small = d.thumb.as_ref().map(|t| self.thumbs.join(format!("{t}.s.jpg")));
+                    let mut files = d.files.clone();
+                    if files.is_empty() {
+                        files.push((d.path.clone(), d.bytes));
+                    }
+                    for (fp, bytes) in &files {
+                        let ext = Path::new(fp).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+                        let shown = fp == &d.path;
+                        let note = format!("{}{}", fmt_size(*bytes), if shown { " · shown" } else { "" });
+                        let r = widgets::list_row(ui, false, &format!(".{ext}"), &note, w, egui::Sense::click_and_drag())
+                            .on_hover_text(format!("{fp}\nDrag it out, or right-click for more"));
+                        if r.drag_started_by(egui::PointerButton::Primary) {
+                            drag_out = Some((PathBuf::from(fp), small.clone()));
+                        }
+                        if r.double_clicked() {
+                            pending = Some((fp.clone(), Action::Open));
+                        }
+                        r.context_menu(|ui| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            for (label, a) in [("Open", Action::Open), ("Open in F3D", Action::F3d), ("Show in Explorer", Action::Reveal), ("Copy path", Action::CopyPath), ("Copy file", Action::CopyFile)] {
+                                if matches!(a, Action::F3d) && self.f3d.is_none() {
+                                    continue;
+                                }
+                                if widgets::menu_row(ui, false, label, "", 170.0).clicked() {
+                                    pending = Some((fp.clone(), a));
+                                    ui.close();
+                                }
+                            }
+                        });
+                    }
+                });
                 widgets::section(ui, "Model", None, |ui| {
                     egui::Grid::new("stats").num_columns(2).spacing(egui::vec2(12.0, 5.0)).show(ui, |ui| {
                         let row = |ui: &mut egui::Ui, k: &str, v: String| {
@@ -902,7 +945,7 @@ impl eframe::App for App {
                         if d.bones > 0 {
                             row(ui, "bones", d.bones.to_string());
                         }
-                        row(ui, "file", format!("{:.1} MB", d.bytes as f64 / 1048576.0));
+                        row(ui, "file", format!(".{} · {}", d.format, fmt_size(d.bytes)));
                         if let Some(s) = &d.source {
                             row(ui, "source", s.clone());
                         }
@@ -1000,7 +1043,7 @@ impl eframe::App for App {
                         self.pick_folder();
                     }
                     ui.add_space(6.0);
-                    ui.label(egui::RichText::new("or drop a folder with .glb models on this window").color(p.muted));
+                    ui.label(egui::RichText::new("or drop a folder with 3D models on this window").color(p.muted));
                 });
             } else if self.hits.is_empty() && self.job.is_none() {
                 ui.label(egui::RichText::new("Nothing matches. Remove a filter or check the spelling.").color(p.muted));

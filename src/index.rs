@@ -3,7 +3,7 @@
 use crate::{ai, db, model, render::Renderer, tags};
 use anyhow::Result;
 use rayon::prelude::*;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -13,7 +13,7 @@ pub const BG: [u8; 3] = [30, 30, 30];
 pub const THUMB: u32 = 512;
 pub const SMALL: u32 = 192;
 
-/// Where the index, thumbnails and AI tagger live: `--library DIR`, else `GLBSHELF_HOME`, else `%LOCALAPPDATA%\glbshelf`.
+/// Where the index, thumbnails and AI tagger live: `--library DIR`, else `MODELSHELF_HOME`, else `%LOCALAPPDATA%\modelshelf`.
 #[derive(Clone)]
 pub struct Library {
     pub dir: PathBuf,
@@ -22,9 +22,19 @@ pub struct Library {
 impl Library {
     pub fn locate(over: Option<PathBuf>) -> Library {
         let dir = over
-            .or_else(|| std::env::var_os("GLBSHELF_HOME").map(PathBuf::from))
-            .or_else(|| std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("glbshelf")))
-            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default().join(".glbshelf"));
+            .or_else(|| std::env::var_os("MODELSHELF_HOME").map(PathBuf::from))
+            .or_else(|| {
+                std::env::var_os("LOCALAPPDATA").map(|d| {
+                    let new = PathBuf::from(&d).join("modelshelf");
+                    // the app used to be called glbshelf: take its library along
+                    let old = PathBuf::from(&d).join("glbshelf");
+                    if !new.exists() && old.join("shelf.db").is_file() {
+                        let _ = std::fs::rename(&old, &new);
+                    }
+                    new
+                })
+            })
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default().join(".modelshelf"));
         Library { dir }
     }
     pub fn db(&self) -> PathBuf {
@@ -77,14 +87,18 @@ impl Default for Opts {
     }
 }
 
-/// Thumbnail file names are a hash of the full path, so nothing collides.
-pub fn thumb_name(path: &str) -> String {
+fn fnv(s: &str) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
-    for b in path.to_lowercase().bytes() {
+    for b in s.bytes() {
         h ^= b as u64;
         h = h.wrapping_mul(0x100000001b3);
     }
-    format!("{h:016x}")
+    h
+}
+
+/// Thumbnail file names are a hash of the model key, so nothing collides.
+pub fn thumb_name(key: &str) -> String {
+    format!("{:016x}", fnv(&key.to_lowercase()))
 }
 
 pub fn delete_thumbs(lib: &Library, names: &[String]) {
@@ -95,19 +109,57 @@ pub fn delete_thumbs(lib: &Library, names: &[String]) {
     }
 }
 
-struct Todo {
+struct FileInfo {
     path: String,
     rel: String,
-    root_id: i64,
-    root_name: String,
-    flip: bool,
+    ext: String,
     bytes: u64,
     mtime: i64,
 }
 
+/// One model: every file with the same name in the same folder (chair.fbx, chair.glb, chair.obj).
+struct Todo {
+    key: String,
+    files: Vec<FileInfo>,
+    sig: String,
+    root_id: i64,
+    root_name: String,
+    flip: bool,
+}
+
 struct Done {
     todo: usize,
-    result: Result<(model::Model, Vec<&'static str>), String>,
+    /// (index of the file shown, model, thumbnail colours)
+    result: Result<(usize, model::Model, Vec<&'static str>), String>,
+}
+
+/// Load a model's files and keep the one that tells the most (see `Model::richness`, then format, then size).
+fn load_best(t: &Todo, point: bool) -> Result<(usize, model::Model)> {
+    let mut order: Vec<usize> = (0..t.files.len()).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(model::format_rank(&t.files[i].ext)));
+    let mut best: Option<(usize, model::Model)> = None;
+    let mut first_err = None;
+    for i in order {
+        match model::load(Path::new(&t.files[i].path), 512, point) {
+            Ok(m) => {
+                let better = match &best {
+                    None => true,
+                    Some((bi, bm)) => {
+                        let a = (m.richness(), model::format_rank(&t.files[i].ext), t.files[i].bytes);
+                        let b = (bm.richness(), model::format_rank(&t.files[*bi].ext), t.files[*bi].bytes);
+                        a > b
+                    }
+                };
+                if better {
+                    best = Some((i, m));
+                }
+            }
+            Err(e) => {
+                first_err.get_or_insert(e.context(format!(".{}", t.files[i].ext)));
+            }
+        }
+    }
+    best.ok_or_else(|| first_err.unwrap_or_else(|| anyhow::anyhow!("no files")))
 }
 
 /// Scan every folder, render what is new or changed, then run the AI tagger. Returns a one-line summary.
@@ -130,7 +182,7 @@ pub fn run(lib: &Library, o: &Opts, sink: &dyn Fn(Event), cancel: &AtomicBool) -
 
     let roots = db::roots(&conn)?;
     if roots.is_empty() {
-        return Ok("No folders yet. Add one with `glbshelf add <folder>` or in the window.".into());
+        return Ok("No folders yet. Add one with `modelshelf add <folder>` or in the window.".into());
     }
     let mut todo: Vec<Todo> = Vec::new();
     let mut removed = 0;
@@ -146,51 +198,59 @@ pub fn run(lib: &Library, o: &Opts, sink: &dyn Fn(Event), cancel: &AtomicBool) -
         }
         sink(Event::Status(format!("Looking for models in {}", r.path)));
         let root_name = root.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
-        let mut files: Vec<Todo> = Vec::new();
-        for e in walkdir::WalkDir::new(&root).into_iter().filter_entry(|e| e.file_name() != ".glbshelf").flatten() {
+        // group files by name: chair.fbx + chair.glb are one model
+        let mut groups: BTreeMap<String, Vec<FileInfo>> = BTreeMap::new();
+        let hidden = |e: &walkdir::DirEntry| e.depth() > 0 && e.file_name().to_string_lossy().starts_with('.');
+        for e in walkdir::WalkDir::new(&root).into_iter().filter_entry(|e| !hidden(e)).flatten() {
             let p = e.path();
-            if !e.file_type().is_file() || !p.extension().is_some_and(|x| x.eq_ignore_ascii_case("glb")) {
+            let ext = model::ext_of(p);
+            if !e.file_type().is_file() || !model::EXTENSIONS.contains(&ext.as_str()) {
                 continue;
             }
             let Ok(md) = e.metadata() else { continue };
             let mtime = md.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64).unwrap_or(0);
             let rel = p.strip_prefix(&root).unwrap_or(p).to_string_lossy().replace('\\', "/");
-            files.push(Todo {
-                path: p.to_string_lossy().to_string(),
-                rel,
-                root_id: r.id,
-                root_name: root_name.clone(),
-                flip: r.flip,
-                bytes: md.len(),
-                mtime,
-            });
+            groups.entry(db::model_key(p)).or_default().push(FileInfo { path: p.to_string_lossy().to_string(), rel, ext, bytes: md.len(), mtime });
         }
+        let files: Vec<Todo> = groups
+            .into_iter()
+            .map(|(key, mut files)| {
+                files.sort_by(|a, b| a.path.cmp(&b.path));
+                let sig_src: String = files.iter().map(|f| format!("{}|{}|{};", f.path, f.bytes, f.mtime)).collect();
+                Todo { key, files, sig: format!("{:016x}", fnv(&sig_src)), root_id: r.id, root_name: root_name.clone(), flip: r.flip }
+            })
+            .collect();
         if full {
-            let present: HashSet<String> = files.iter().map(|f| f.path.clone()).collect();
+            let present: HashSet<String> = files.iter().map(|f| f.key.clone()).collect();
             let gone = db::remove_missing(&conn, r.id, &present)?;
             removed += gone.len();
             delete_thumbs(lib, &gone);
         }
         let known = db::known(&conn, r.id)?;
         for f in files {
-            if o.only.as_ref().is_some_and(|s| !f.rel.to_lowercase().contains(&s.to_lowercase())) {
+            if o.only.as_ref().is_some_and(|s| !f.files.iter().any(|x| x.rel.to_lowercase().contains(&s.to_lowercase()))) {
                 continue;
             }
-            if !force && known.get(&f.path) == Some(&(f.bytes as i64, f.mtime, f.flip)) {
+            if !force && known.get(&f.key) == Some(&(f.sig.clone(), f.flip)) {
                 up_to_date += 1;
                 continue;
             }
             todo.push(f);
         }
     }
-    todo.sort_by(|a, b| a.path.cmp(&b.path));
+    todo.sort_by(|a, b| a.key.cmp(&b.key));
     if let Some(l) = o.limit {
         todo.truncate(l);
     }
     if removed > 0 {
         sink(Event::Changed);
     }
-    sink(Event::Status(format!("{} models to render, {up_to_date} up to date", todo.len())));
+    let extra: usize = todo.iter().map(|t| t.files.len() - 1).sum();
+    sink(Event::Status(format!(
+        "{} models to render{}, {up_to_date} up to date",
+        todo.len(),
+        if extra > 0 { format!(" ({extra} extra files in other formats)") } else { String::new() }
+    )));
     let (mut rendered, mut errors) = (0, 0);
     if !todo.is_empty() {
         (rendered, errors) = render_all(lib, o, &mut conn, &todo, point, sink, cancel)?;
@@ -241,11 +301,11 @@ fn render_all(
                     }
                     let t = &todo[i];
                     let result = (|| -> Result<_> {
-                        let m = model::load(Path::new(&t.path), 512, point)?;
+                        let (ci, m) = load_best(t, point)?;
                         let shot = renderer.render(&m, t.flip)?;
                         let colors = tags::colors(&shot.rgba);
-                        save_thumbs(&shot.rgba, shot.size, &thumbs.join(thumb_name(&t.path)))?;
-                        Ok((m, colors))
+                        save_thumbs(&shot.rgba, shot.size, &thumbs.join(thumb_name(&t.key)))?;
+                        Ok((ci, m, colors))
                     })()
                     .map_err(|e| format!("{e:#}"));
                     let _ = tx.send(Done { todo: i, result });
@@ -258,22 +318,30 @@ fn render_all(
         for d in rx {
             n += 1;
             let t = &todo[d.todo];
-            let name = t.rel.rsplit('/').next().unwrap_or("").trim_end_matches(".glb").trim_end_matches(".GLB").to_string();
+            let ci = d.result.as_ref().map(|r| r.0).unwrap_or(0);
+            let f = &t.files[ci];
+            let name = Path::new(&f.path).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+            let formats: Vec<String> = t.files.iter().map(|x| x.ext.clone()).collect();
+            let file_list: Vec<(String, u64)> = t.files.iter().map(|x| (x.path.clone(), x.bytes)).collect();
             match &d.result {
-                Ok((m, colors)) => {
+                Ok((_, m, colors)) => {
                     let it = m.source_asset.as_ref().and_then(|s| items.get(&s.to_lowercase())).cloned().unwrap_or_default();
-                    let tg = tags::derive(&t.rel, &t.root_name, m, colors, &it);
+                    let tg = tags::derive(&f.rel, &t.root_name, m, colors, &it, &formats);
                     let dims = m.bbox_max - m.bbox_min;
-                    let thumb = thumb_name(&t.path);
+                    let thumb = thumb_name(&t.key);
                     db::upsert(
                         &batch,
                         &db::Record {
-                            path: &t.path,
+                            key: &t.key,
+                            path: &f.path,
+                            format: &f.ext,
+                            files: &file_list,
+                            sig: &t.sig,
                             root_id: t.root_id,
-                            rel: &t.rel,
+                            rel: &f.rel,
                             name: &name,
-                            bytes: t.bytes,
-                            mtime: t.mtime,
+                            bytes: f.bytes,
+                            mtime: f.mtime,
                             flip: t.flip,
                             verts: m.vertex_count,
                             tris: m.triangle_count,
@@ -291,12 +359,13 @@ fn render_all(
                 }
                 Err(e) => {
                     errors += 1;
-                    sink(Event::Status(format!("Can't read {}: {e}", t.path)));
-                    let tg = tags::derive_error(&t.rel, &t.root_name);
+                    sink(Event::Status(format!("Can't read {}: {e}", f.path)));
+                    let tg = tags::derive_error(&f.rel, &t.root_name, &formats);
                     db::upsert(
                         &batch,
                         &db::Record {
-                            path: &t.path, root_id: t.root_id, rel: &t.rel, name: &name, bytes: t.bytes, mtime: 0, flip: t.flip,
+                            key: &t.key, path: &f.path, format: &f.ext, files: &file_list, sig: "", root_id: t.root_id,
+                            rel: &f.rel, name: &name, bytes: f.bytes, mtime: 0, flip: t.flip,
                             verts: 0, tris: 0, bones: 0, clips: &[], rigged: false, dims: [0.0; 3], thumb: None, error: Some(e),
                             source: None, tags: &tg, text: "",
                         },

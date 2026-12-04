@@ -1,7 +1,7 @@
-"""glbshelf AI tags: zero-shot classify every model thumbnail with SigLIP 2 (open_clip).
+"""modelshelf AI tags: zero-shot classify every model thumbnail with SigLIP 2 (open_clip).
 
 Image embeddings are stored in shelf.db (ai_embed), so a changed vocab.txt only needs re-scoring.
-Tags go to ai_tags (kept across `glbshelf index` runs) and are copied into tags with source 'ai'.
+Tags go to ai_tags (kept across `modelshelf index` runs) and are copied into tags with source 'ai'.
 
   python classify.py --db shelf.db --thumbs THUMBS_DIR --vocab vocab.txt [--sample N] [--show TEXT]
 
@@ -61,19 +61,19 @@ def load_vocab(path):
 def open_db(path):
     c = sqlite3.connect(path, timeout=30)
     c.executescript(
-        """CREATE TABLE IF NOT EXISTS ai_embed(path TEXT PRIMARY KEY, stamp INTEGER, model TEXT, vec BLOB);
-           CREATE TABLE IF NOT EXISTS ai_tags(path TEXT NOT NULL, tag TEXT NOT NULL, score REAL, PRIMARY KEY(path, tag));"""
+        """CREATE TABLE IF NOT EXISTS ai_embed(key TEXT PRIMARY KEY, stamp INTEGER, model TEXT, vec BLOB);
+           CREATE TABLE IF NOT EXISTS ai_tags(key TEXT NOT NULL, tag TEXT NOT NULL, score REAL, PRIMARY KEY(key, tag));"""
     )
     # embeddings of files that left the index
-    c.execute("DELETE FROM ai_embed WHERE path NOT IN (SELECT path FROM models)")
+    c.execute("DELETE FROM ai_embed WHERE key NOT IN (SELECT key FROM models)")
     c.commit()
     return c
 
 
 def embed_missing(c, thumbs, model, preprocess, dev, batch):
-    have = {r: (s, m) for r, s, m in c.execute("SELECT path, stamp, model FROM ai_embed")}
+    have = {r: (s, m) for r, s, m in c.execute("SELECT key, stamp, model FROM ai_embed")}
     todo = []
-    for rel, thumb in c.execute("SELECT path, thumb FROM models WHERE thumb IS NOT NULL"):
+    for rel, thumb in c.execute("SELECT key, thumb FROM models WHERE thumb IS NOT NULL"):
         p = os.path.join(thumbs, thumb + ".jpg")
         try:
             stamp = int(os.stat(p).st_mtime)
@@ -98,7 +98,7 @@ def embed_missing(c, thumbs, model, preprocess, dev, batch):
                 f = model.encode_image(x)
                 f = torch.nn.functional.normalize(f.float(), dim=-1).cpu().numpy().astype(np.float16)
             c.executemany(
-                "INSERT OR REPLACE INTO ai_embed(path, stamp, model, vec) VALUES(?,?,?,?)",
+                "INSERT OR REPLACE INTO ai_embed(key, stamp, model, vec) VALUES(?,?,?,?)",
                 [(r, s, MODEL[0], v.tobytes()) for (r, _, s), v in zip(chunk, f)],
             )
             c.commit()
@@ -117,7 +117,7 @@ def text_features(model, tokenizer, prompts, dev):
 
 
 def score(c, vocab, txt, scale, bias, only=None):
-    rows = c.execute("SELECT path, vec FROM ai_embed WHERE model=?", (MODEL[0],)).fetchall()
+    rows = c.execute("SELECT key, vec FROM ai_embed WHERE model=?", (MODEL[0],)).fetchall()
     if only:
         rows = [r for r in rows if only.lower() in r[0].lower()]
     rels = [r for r, _ in rows]
@@ -149,12 +149,12 @@ def score(c, vocab, txt, scale, bias, only=None):
 def write(c, result):
     c.execute("DELETE FROM ai_tags")
     c.executemany(
-        "INSERT INTO ai_tags(path, tag, score) VALUES(?,?,?)",
+        "INSERT INTO ai_tags(key, tag, score) VALUES(?,?,?)",
         [(rel, t, s) for rel, tags in result.items() for t, s in tags.items()],
     )
     c.execute("DELETE FROM tags WHERE source='ai'")
     c.execute(
-        "INSERT OR IGNORE INTO tags(model_id, tag, source) SELECT m.id, a.tag, 'ai' FROM ai_tags a JOIN models m ON m.path=a.path"
+        "INSERT OR IGNORE INTO tags(model_id, tag, source) SELECT m.id, a.tag, 'ai' FROM ai_tags a JOIN models m ON m.key=a.key"
     )
     c.execute("DELETE FROM fts")
     c.execute(

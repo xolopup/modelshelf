@@ -88,7 +88,7 @@ pub fn classify_prepare(lib: &Library) -> Result<PathBuf> {
 /// Embed new thumbnails and (re)write all AI tags.
 pub fn classify(lib: &Library, sink: &dyn Fn(Event), cancel: &AtomicBool) -> Result<()> {
     if !installed(lib) {
-        bail!("AI tags are not set up yet (run `glbshelf setup-ai`)");
+        bail!("AI tags are not set up yet (run `modelshelf setup-ai`)");
     }
     let script = classify_prepare(lib)?;
     sink(Event::Status("AI tags: loading the image model".into()));

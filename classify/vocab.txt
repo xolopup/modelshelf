@@ -1,4 +1,4 @@
-# glbshelf AI tag vocabulary. Edit freely, then run classify.py again (re-scoring is fast).
+# modelshelf AI tag vocabulary. Edit freely, then run classify.py again (re-scoring is fast).
 #
 #   label: parent, parent      the label becomes ai:<label> (spaces -> -), parents are added when it matches
 #   tag = prompt text          use a short tag name with a longer description (any section)

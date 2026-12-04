@@ -273,8 +273,13 @@ pub fn section<R>(ui: &mut Ui, title: &str, tip_text: Option<&str>, add: impl Fn
 
 /// A menu / list row: hovered `field` fill, selected in inverse video with ▸, note right-aligned.
 pub fn menu_row(ui: &mut Ui, selected: bool, text: &str, note: &str, width: f32) -> Response {
+    list_row(ui, selected, text, note, width, Sense::click())
+}
+
+/// `menu_row` with a chosen sense (e.g. click_and_drag for rows that can be dragged out).
+pub fn list_row(ui: &mut Ui, selected: bool, text: &str, note: &str, width: f32, sense: Sense) -> Response {
     let p = pal(ui);
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, ROW), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, ROW), sense);
     let (fg, nt) = if selected {
         ui.painter().rect_filled(rect, 0.0, p.accent);
         (p.on_accent, p.on_accent)

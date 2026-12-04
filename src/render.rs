@@ -93,7 +93,7 @@ impl Renderer {
         .map_err(|e| anyhow!("no GPU adapter: {e}"))?;
         let adapter_name = adapter.get_info().name;
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("glbshelf"),
+            label: Some("modelshelf"),
             required_limits: adapter.limits(),
             ..Default::default()
         }))?;

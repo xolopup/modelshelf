@@ -111,8 +111,9 @@ pub struct Tagged {
 }
 
 /// Tags for a file that could not be read.
-pub fn derive_error(rel: &str, root_name: &str) -> Vec<(String, &'static str)> {
+pub fn derive_error(rel: &str, root_name: &str, formats: &[String]) -> Vec<(String, &'static str)> {
     let mut v = vec![(format!("root:{root_name}"), "auto"), ("error".to_string(), "auto")];
+    v.extend(formats.iter().map(|f| (format!("format:{f}"), "auto")));
     if let Some((first, _)) = rel.split_once('/') {
         v.push((format!("folder:{}", first.to_lowercase()), "auto"));
     }
@@ -120,7 +121,8 @@ pub fn derive_error(rel: &str, root_name: &str) -> Vec<(String, &'static str)> {
 }
 
 /// `rel`: path inside the added folder (forward slashes), `root_name`: that folder's name.
-pub fn derive(rel: &str, root_name: &str, m: &Model, colors: &[&str], items: &[String]) -> Tagged {
+/// `formats`: extensions of all the model's files (chair.fbx + chair.glb -> fbx, glb).
+pub fn derive(rel: &str, root_name: &str, m: &Model, colors: &[&str], items: &[String], formats: &[String]) -> Tagged {
     let mut tags: Vec<(String, &'static str)> = Vec::new();
     let mut seen = BTreeSet::new();
     let mut add = |t: String, src: &'static str, tags: &mut Vec<(String, &'static str)>| {
@@ -133,8 +135,11 @@ pub fn derive(rel: &str, root_name: &str, m: &Model, colors: &[&str], items: &[S
     if parts.len() > 1 {
         add(format!("folder:{}", parts[0].to_lowercase()), "auto", &mut tags);
     }
-    let name = parts.last().copied().unwrap_or("");
-    let name = name.strip_suffix(".glb").or_else(|| name.strip_suffix(".GLB")).unwrap_or(name);
+    let file = parts.last().copied().unwrap_or("");
+    let name = file.rsplit_once('.').map(|(n, _)| n).unwrap_or(file);
+    for f in formats {
+        add(format!("format:{f}"), "auto", &mut tags);
+    }
 
     // Folder words (after an Unreal "Content" folder if there is one).
     let start = parts.iter().position(|p| p.eq_ignore_ascii_case("content")).map(|i| i + 1).unwrap_or(0);
