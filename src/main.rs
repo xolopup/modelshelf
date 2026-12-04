@@ -5,6 +5,8 @@ mod items;
 mod model;
 mod render;
 mod tags;
+mod theme;
+mod widgets;
 
 use anyhow::{bail, Result};
 use std::path::PathBuf;

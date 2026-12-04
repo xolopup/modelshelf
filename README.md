@@ -11,6 +11,13 @@ cargo build --release
 
 Data lives in `<folder>\.glbshelf\` (`shelf.db` SQLite + `thumbs\`). Run `glbshelf --help` for all options and the query syntax.
 
+## Look
+
+The window uses the **Avipack TUI** design system:
+one monospace font at one size, 1px line boxes, `[ bracketed ]` buttons, square corners, and purple
+inverse video for what is selected. Dark and light follow the OS theme. `src/theme.rs` has the palettes and
+egui style; `src/widgets.rs` draws the controls (button, chip, tag, field, slider, section, tip, menu row).
+
 ## AI tags (optional)
 
 `classify\classify.py` tags each thumbnail with SigLIP 2 (open_clip) against `classify\vocab.txt`

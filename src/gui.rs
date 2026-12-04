@@ -1,5 +1,6 @@
-//! egui browser: search box, tag chips, thumbnail grid, details panel with actions and user tags.
-use crate::{db, index};
+//! egui browser in the Avipack TUI look: search box, tag chips, thumbnail grid, details panel.
+use crate::theme::{self, Palette};
+use crate::{db, index, widgets};
 use anyhow::Result;
 use eframe::egui;
 use std::collections::{HashMap, HashSet};
@@ -26,7 +27,7 @@ pub fn run(root: PathBuf) -> Result<()> {
         "glbshelf",
         opts,
         Box::new(move |cc| {
-            let _ = &cc.egui_ctx;
+            theme::apply(&cc.egui_ctx);
             let mut app = App::new(root, conn);
             app.refresh();
             Ok(Box::new(app))
@@ -65,6 +66,8 @@ struct App {
     /// query text the dropdown was closed for with Esc
     sugg_closed: Option<String>,
     search_focused: bool,
+    /// show every clip name in the details panel
+    all_clips: bool,
 }
 
 #[derive(Clone)]
@@ -108,7 +111,7 @@ impl App {
             selected: None,
             detail: None,
             new_tag: String::new(),
-            status: format!("{total} models indexed"),
+            status: format!("{total} models"),
             tile: 168.0,
             frame_no: 0,
             cache: ThumbCache::new(),
@@ -124,6 +127,7 @@ impl App {
             sugg_idx: 0,
             sugg_closed: None,
             search_focused: false,
+            all_clips: false,
         }
     }
 
@@ -144,6 +148,7 @@ impl App {
 
     fn select(&mut self, id: i64) {
         self.selected = Some(id);
+        self.all_clips = false;
         self.detail = db::detail(&self.conn, id).ok().flatten();
     }
 
@@ -306,9 +311,19 @@ impl App {
             } else {
                 egui::CursorIcon::ResizeNorth
             });
+            let p = Palette::of(ctx);
             let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("autoscroll")));
-            painter.circle(a.anchor, 11.0, egui::Color32::from_black_alpha(160), egui::Stroke::new(1.5, egui::Color32::WHITE));
-            painter.circle_filled(a.anchor, 2.5, egui::Color32::WHITE);
+            let c = a.anchor;
+            painter.rect(egui::Rect::from_center_size(c, egui::vec2(18.0, 22.0)), 0.0, p.bg, egui::Stroke::new(1.0, p.accent), egui::StrokeKind::Inside);
+            for dir in [-1.0f32, 1.0] {
+                let tip = c + egui::vec2(0.0, 7.0 * dir);
+                let base = c + egui::vec2(0.0, 2.0 * dir);
+                painter.add(egui::Shape::convex_polygon(
+                    vec![tip, base + egui::vec2(4.0, 0.0), base + egui::vec2(-4.0, 0.0)],
+                    p.accent,
+                    egui::Stroke::NONE,
+                ));
+            }
             ctx.request_repaint();
         }
 
@@ -327,7 +342,7 @@ impl App {
         let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         let opts = drag::Options { mode: drag::DragMode::Copy, ..Default::default() };
         self.status = match drag::start_drag(frame, drag::DragItem::Files(vec![path]), image, |_, _| {}, opts) {
-            Ok(()) => format!("dragged {name}"),
+            Ok(()) => format!("√ dragged {name}"),
             Err(e) => format!("drag failed: {e}"),
         };
     }
@@ -338,25 +353,25 @@ impl App {
             match what {
                 Action::Open => {
                     spawn(std::process::Command::new("explorer").arg(&p))?;
-                    Ok(format!("opened {rel}"))
+                    Ok(format!("√ opened {rel}"))
                 }
                 Action::F3d => {
                     let exe = self.f3d.clone().ok_or_else(|| anyhow::anyhow!("F3D not found (winget install f3d-app.f3d)"))?;
                     spawn(std::process::Command::new(exe).arg(&p))?;
-                    Ok(format!("opened {rel} in F3D"))
+                    Ok(format!("√ opened {rel} in F3D"))
                 }
                 Action::Reveal => {
                     use std::os::windows::process::CommandExt;
                     spawn(std::process::Command::new("explorer").raw_arg(format!("/select,\"{}\"", p.display())))?;
-                    Ok("shown in Explorer".into())
+                    Ok("√ shown in Explorer".into())
                 }
                 Action::CopyPath => {
                     clipboard_win::set_clipboard_string(&p.to_string_lossy()).map_err(|e| anyhow::anyhow!("{e}"))?;
-                    Ok("path copied".into())
+                    Ok("√ path copied".into())
                 }
                 Action::CopyFile => {
                     copy_file_to_clipboard(&p)?;
-                    Ok("file copied - paste it in Explorer or Resonite".into())
+                    Ok("√ file copied - paste it in Explorer or Resonite".into())
                 }
             }
         })();
@@ -409,27 +424,42 @@ fn copy_file_to_clipboard(p: &Path) -> Result<()> {
     Ok(())
 }
 
-fn chip(ui: &mut egui::Ui, text: &str, source: &str) -> egui::Response {
-    let color = match source {
-        "user" => egui::Color32::from_rgb(70, 110, 170),
-        "item" => egui::Color32::from_rgb(150, 105, 40),
-        "auto" => egui::Color32::from_rgb(70, 75, 85),
-        "color" => egui::Color32::from_rgb(85, 70, 95),
-        "ai" => egui::Color32::from_rgb(40, 105, 95),
-        _ => egui::Color32::from_rgb(55, 58, 64),
-    };
-    ui.add(egui::Button::new(egui::RichText::new(text).size(12.0).color(egui::Color32::WHITE)).fill(color).corner_radius(8.0).small())
+/// What a tag's source means, in words (hover text on tags).
+fn source_word(s: &str) -> &'static str {
+    match s {
+        "user" => "your tag",
+        "ai" => "guessed by the image classifier",
+        "color" => "main colour of the thumbnail",
+        "item" => "game item name",
+        "path" => "from the folder path",
+        "name" => "from the file name",
+        _ => "from the model file",
+    }
+}
+
+impl App {
+    /// Add a filter term, or take it out again if it is already there (also drops its opposite).
+    fn toggle_filter(&mut self, term: &str) {
+        let opposite = term.strip_prefix('-').map(String::from).unwrap_or_else(|| format!("-{term}"));
+        let had = self.query.split_whitespace().any(|t| t == term);
+        let kept: Vec<&str> = self.query.split_whitespace().filter(|t| *t != term && *t != opposite).collect();
+        self.query = kept.join(" ");
+        if !had {
+            self.add_filter(term);
+        }
+    }
 }
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.frame_no += 1;
         let ctx = ui.ctx().clone();
+        let p = Palette::of(&ctx);
         let mut pending: Option<(String, Action)> = None;
         let mut drag_out: Option<(PathBuf, Option<PathBuf>)> = None;
+        let pad = |x: i8, y: i8| egui::Frame::NONE.fill(p.bg).inner_margin(egui::Margin::symmetric(x, y));
 
-        egui::Panel::top("search").show(ui, |ui| {
-            ui.add_space(6.0);
+        egui::Panel::top("search").frame(pad(12, 8)).show(ui, |ui| {
             // dropdown keys, taken before the text box sees them (Tab would move focus)
             let open = self.search_focused && !self.sugg.is_empty() && self.sugg_closed.as_deref() != Some(&self.query);
             let mut take: Option<Sugg> = None;
@@ -451,11 +481,10 @@ impl eframe::App for App {
                 });
             }
             ui.horizontal(|ui| {
-                let r = ui.add(
-                    egui::TextEdit::singleline(&mut self.query)
-                        .hint_text("search: kerfur animated  game:abiotic size:large -cutout  clips>10")
-                        .desired_width(ui.available_width() - 330.0),
-                );
+                ui.label(egui::RichText::new("glbshelf").font(theme::heading()).color(p.text).strong());
+                ui.add_space(8.0);
+                let w = (ui.available_width() - 290.0).max(200.0);
+                let r = widgets::field(ui, &mut self.query, "search  kerfur animated  game:abiotic -cutout  clips>10", w);
                 if self.frame_no == 2 {
                     r.request_focus();
                 }
@@ -473,26 +502,20 @@ impl eframe::App for App {
                 let open = self.search_focused && !self.sugg.is_empty() && self.sugg_closed.as_deref() != Some(&self.query);
                 if open {
                     let mut clicked: Option<Sugg> = None;
+                    let menu_w = r.rect.width().min(460.0);
                     egui::Area::new(egui::Id::unique("search_sugg"))
                         .order(egui::Order::Foreground)
                         .fixed_pos(r.rect.left_bottom() + egui::vec2(0.0, 2.0))
                         .show(ui.ctx(), |ui| {
-                            egui::Frame::popup(ui.style()).show(ui, |ui| {
-                                ui.set_min_width(r.rect.width().min(420.0));
+                            widgets::menu_frame(ui).show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 0.0;
                                 for (k, sg) in self.sugg.iter().enumerate() {
-                                    let sel = k == self.sugg_idx;
-                                    let resp = ui
-                                        .horizontal(|ui| {
-                                            let t = ui.selectable_label(sel, egui::RichText::new(&sg.insert).monospace());
-                                            ui.weak(&sg.note);
-                                            t
-                                        })
-                                        .inner;
-                                    if resp.clicked() {
+                                    if widgets::menu_row(ui, k == self.sugg_idx, &sg.insert, &sg.note, menu_w).clicked() {
                                         clicked = Some(sg.clone());
                                     }
                                 }
-                                ui.weak("↑↓ choose   Tab/Enter insert   Esc close");
+                                ui.add_space(4.0);
+                                ui.label(egui::RichText::new("↑↓ choose · Tab insert · Esc close").color(p.muted));
                             });
                         });
                     if let Some(sg) = clicked {
@@ -502,146 +525,162 @@ impl eframe::App for App {
                         r.request_focus();
                     }
                 }
-                if ui.button("✖").on_hover_text("clear").clicked() {
+                if !self.query.is_empty() && widgets::close_button(ui).on_hover_text("Clear the search").clicked() {
                     self.query.clear();
                 }
-                ui.label("ⓘ").on_hover_text(HELP);
-                ui.label(format!("{} results", self.hits.len()));
-                ui.add(egui::Slider::new(&mut self.tile, 96.0..=320.0).show_value(false).text("size"));
+                widgets::tip(ui, HELP);
+                ui.label(egui::RichText::new(format!("{} models", self.hits.len())).color(p.muted));
+                widgets::slider(ui, &mut self.tile, 96.0..=320.0, "size", 120.0).on_hover_text("Thumbnail size");
             });
-            ui.add_space(4.0);
+            ui.add_space(2.0);
             ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                ui.spacing_mut().item_spacing = egui::vec2(14.0, 0.0);
                 let top = self.top.clone();
                 for (t, n) in &top {
-                    let src = if t.starts_with("color:") {
-                        "color"
-                    } else if ["ai:", "material:", "form:"].iter().any(|p| t.starts_with(p)) {
-                        "ai"
-                    } else {
-                        "auto"
-                    };
-                    let r = chip(ui, &format!("{t} {n}"), src).on_hover_text("click: filter, right-click: exclude");
+                    let on = self.query.split_whitespace().any(|q| q == t);
+                    let ex = self.query.split_whitespace().any(|q| q.strip_prefix('-') == Some(t.as_str()));
+                    let r = widgets::chip(ui, on, ex, t, &n.to_string()).on_hover_text("Click: show only these. Right-click: hide these. Click again to undo.");
                     if r.clicked() {
-                        self.add_filter(t);
+                        let term = if ex { format!("-{t}") } else { t.clone() };
+                        self.toggle_filter(&term);
                     }
                     if r.secondary_clicked() {
-                        self.add_filter(&format!("-{t}"));
+                        self.toggle_filter(&format!("-{t}"));
                     }
                 }
             });
-            ui.add_space(4.0);
         });
         self.refresh();
 
-        egui::Panel::bottom("status").show(ui, |ui| {
+        egui::Panel::bottom("status").frame(pad(12, 3)).show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(&self.status);
+                let col = if self.status.starts_with('√') {
+                    p.success
+                } else if self.status.starts_with("error") || self.status.contains("failed") {
+                    p.error
+                } else {
+                    p.muted
+                };
+                ui.label(egui::RichText::new(&self.status).color(col));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.weak(self.root.display().to_string());
+                    ui.label(egui::RichText::new(self.root.display().to_string()).color(p.muted));
                 });
             });
         });
 
-        egui::Panel::right("detail").resizable(true).default_size(380.0).min_size(280.0).show(ui, |ui| {
+        egui::Panel::right("detail").resizable(true).default_size(380.0).min_size(300.0).frame(pad(12, 12)).show(ui, |ui| {
             let Some(d) = self.detail.take() else {
-                ui.weak("Select a model.");
+                ui.label(egui::RichText::new("Select a model to see it here.").color(p.muted));
                 return;
             };
             let id = self.selected.unwrap_or_default();
-            egui::ScrollArea::vertical().show(ui, |ui| {
+            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                 if let Some(t) = &d.thumb {
                     let w = ui.available_width();
-                    match self.tex(t, false) {
-                        Some(st) => {
-                            ui.add(egui::Image::from_texture(st).fit_to_exact_size(egui::vec2(w, w)));
-                        }
-                        None => {
-                            ui.allocate_space(egui::vec2(w, w));
-                        }
+                    let (rect, _) = ui.allocate_exact_size(egui::vec2(w, w), egui::Sense::hover());
+                    if let Some(st) = self.tex(t, false) {
+                        egui::Image::from_texture(st).paint_at(ui, rect);
                     }
-                }
-                ui.heading(&d.name);
-                ui.add(egui::Label::new(egui::RichText::new(&d.rel).weak().size(11.0)).wrap());
-                if let Some(e) = &d.error {
-                    ui.colored_label(egui::Color32::LIGHT_RED, e);
+                    ui.painter().rect_stroke(rect, 0.0, egui::Stroke::new(1.0, p.line), egui::StrokeKind::Inside);
                 }
                 ui.add_space(4.0);
-                egui::Grid::new("stats").num_columns(2).show(ui, |ui| {
-                    ui.weak("size");
-                    ui.label(format!("{:.2} × {:.2} × {:.2} m", d.dims[0], d.dims[1], d.dims[2]));
-                    ui.end_row();
-                    ui.weak("mesh");
-                    ui.label(format!("{} verts, {} tris", d.verts, d.tris));
-                    ui.end_row();
-                    if d.bones > 0 {
-                        ui.weak("bones");
-                        ui.label(d.bones.to_string());
-                        ui.end_row();
-                    }
-                    ui.weak("file");
-                    ui.label(format!("{:.1} MB", d.bytes as f64 / 1048576.0));
-                    ui.end_row();
-                    if let Some(s) = &d.source {
-                        ui.weak("source");
-                        ui.add(egui::Label::new(egui::RichText::new(s).size(11.0)).wrap());
-                        ui.end_row();
-                    }
-                });
+                ui.label(egui::RichText::new(&d.name).font(theme::heading()).color(p.text).strong());
+                ui.add(egui::Label::new(egui::RichText::new(&d.rel).color(p.muted)).wrap());
+                if let Some(e) = &d.error {
+                    ui.add(egui::Label::new(egui::RichText::new(format!("Can't read this file: {e}")).color(p.error)).wrap());
+                }
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
-                    for (label, a) in [("Open", Action::Open), ("F3D", Action::F3d), ("Show in Explorer", Action::Reveal), ("Copy path", Action::CopyPath), ("Copy file", Action::CopyFile)] {
-                        if matches!(a, Action::F3d) && self.f3d.is_none() {
-                            continue;
-                        }
-                        if ui.button(label).clicked() {
+                    let main = if self.f3d.is_some() { ("Open in F3D", Action::F3d) } else { ("Open", Action::Open) };
+                    if widgets::primary(ui, main.0).on_hover_text("Double-clicking a thumbnail does the same").clicked() {
+                        pending = Some((d.rel.clone(), main.1));
+                    }
+                    let mut acts = vec![("Show in Explorer", Action::Reveal), ("Copy path", Action::CopyPath), ("Copy file", Action::CopyFile)];
+                    if self.f3d.is_some() {
+                        acts.insert(0, ("Open", Action::Open));
+                    }
+                    for (label, a) in acts {
+                        if widgets::button(ui, label).clicked() {
                             pending = Some((d.rel.clone(), a));
                         }
                     }
                 });
-                ui.separator();
-                ui.label("Tags");
+                ui.add_space(theme::SECTION);
+                widgets::section(ui, "Model", None, |ui| {
+                    egui::Grid::new("stats").num_columns(2).spacing(egui::vec2(12.0, 5.0)).show(ui, |ui| {
+                        let row = |ui: &mut egui::Ui, k: &str, v: String| {
+                            ui.label(egui::RichText::new(k).color(p.muted));
+                            ui.add(egui::Label::new(egui::RichText::new(v).color(p.text)).wrap());
+                            ui.end_row();
+                        };
+                        row(ui, "size", format!("{:.2} × {:.2} × {:.2} m", d.dims[0], d.dims[1], d.dims[2]));
+                        row(ui, "mesh", format!("{} verts · {} tris", d.verts, d.tris));
+                        if d.bones > 0 {
+                            row(ui, "bones", d.bones.to_string());
+                        }
+                        row(ui, "file", format!("{:.1} MB", d.bytes as f64 / 1048576.0));
+                        if let Some(s) = &d.source {
+                            row(ui, "source", s.clone());
+                        }
+                    });
+                });
                 let mut remove: Option<String> = None;
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
-                    for (t, s) in &d.tags {
-                        let label = if s == "user" { format!("{t}  ✖") } else { t.clone() };
-                        let r = chip(ui, &label, s).on_hover_text(format!("source: {s}\nclick: search for it"));
-                        if r.clicked() {
-                            if s == "user" && r.interact_pointer_pos().is_some_and(|p| p.x > r.rect.right() - 18.0) {
-                                remove = Some(t.clone());
-                            } else {
-                                let term = if t.contains(':') { t.clone() } else { format!("tag:{t}") };
-                                self.add_filter(&term);
+                widgets::section(
+                    ui,
+                    "Tags",
+                    Some("Click a tag to search for it. Your own tags have a purple frame and an × to remove them. ai:, material: and form: tags are guesses by the image classifier."),
+                    |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(5.0, 5.0);
+                            for (t, s) in &d.tags {
+                                let mine = s == "user";
+                                let (r, removed) = widgets::tag(ui, t, mine, mine);
+                                let r = r.on_hover_text(source_word(s));
+                                if removed {
+                                    remove = Some(t.clone());
+                                } else if r.clicked() {
+                                    let term = if t.contains(':') { t.clone() } else { format!("tag:{t}") };
+                                    self.add_filter(&term);
+                                }
                             }
-                        }
-                    }
-                });
-                ui.horizontal(|ui| {
-                    let r = ui.add(egui::TextEdit::singleline(&mut self.new_tag).hint_text("add your own tag").desired_width(180.0));
-                    if (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) || ui.button("Add").clicked() {
-                        let tags: Vec<String> = self.new_tag.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
-                        for t in tags {
-                            if let Err(e) = db::add_user_tag(&self.conn, id, &t) {
-                                self.status = format!("error: {e}");
+                        });
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            let r = widgets::field(ui, &mut self.new_tag, "your own tag, e.g. cozy", 180.0);
+                            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            if widgets::link(ui, "+ Add tag").clicked() || enter {
+                                let tags: Vec<String> = self.new_tag.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+                                for t in tags {
+                                    if let Err(e) = db::add_user_tag(&self.conn, id, &t) {
+                                        self.status = format!("error: {e}");
+                                    }
+                                }
+                                self.new_tag.clear();
+                                self.tags_dirty = true;
+                                self.last_query.push('\u{0}'); // re-run search: tag counts changed
+                                r.request_focus();
                             }
-                        }
-                        self.new_tag.clear();
-                        self.tags_dirty = true;
-                        self.last_query.push('\u{0}'); // re-run search: tag counts changed
-                        r.request_focus();
-                    }
-                });
+                        });
+                    },
+                );
                 if let Some(t) = remove {
                     let _ = db::remove_user_tag(&self.conn, id, &t);
                     self.tags_dirty = true;
                     self.last_query.push('\u{0}');
                 }
                 if !d.clip_names.is_empty() {
-                    ui.separator();
-                    egui::CollapsingHeader::new(format!("{} animations", d.clip_names.len())).show(ui, |ui| {
-                        for c in &d.clip_names {
-                            ui.label(egui::RichText::new(c).size(12.0));
+                    let n = d.clip_names.len();
+                    widgets::section(ui, &format!("Animations · {n}"), None, |ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        let shown = if self.all_clips { n } else { n.min(12) };
+                        for c in d.clip_names.iter().take(shown) {
+                            ui.label(egui::RichText::new(c).color(p.text));
+                        }
+                        if n > 12 {
+                            let label = if self.all_clips { "Show fewer".to_string() } else { format!("Show all {n}") };
+                            if widgets::ghost(ui, &label).clicked() {
+                                self.all_clips = !self.all_clips;
+                            }
                         }
                     });
                 }
@@ -655,10 +694,10 @@ impl eframe::App for App {
         });
         self.refresh();
 
-        egui::CentralPanel::default().show(ui, |ui| {
+        egui::CentralPanel::default().frame(pad(12, 12)).show(ui, |ui| {
             let gap = 8.0;
             let tile = self.tile;
-            let label_h = 18.0;
+            let label_h = theme::ROW;
             let cols = ((ui.available_width() + gap) / (tile + gap)).floor().max(1.0) as usize;
             let rows = self.hits.len().div_ceil(cols);
             let mut clicked: Option<(i64, bool)> = None;
@@ -668,6 +707,9 @@ impl eframe::App for App {
             if let Some(y) = target {
                 area = area.vertical_scroll_offset(y);
             }
+            if self.hits.is_empty() {
+                ui.label(egui::RichText::new("Nothing matches. Remove a filter or check the spelling.").color(p.muted));
+            }
             let out = area.show_rows(ui, row_h, rows, |ui, range| {
                 for r in range {
                     ui.horizontal(|ui| {
@@ -676,20 +718,34 @@ impl eframe::App for App {
                             let Some(h) = self.hits.get(r * cols + c).cloned() else { break };
                             let (rect, resp) = ui.allocate_exact_size(egui::vec2(tile, tile + label_h), egui::Sense::click_and_drag());
                             let img_rect = egui::Rect::from_min_size(rect.min, egui::vec2(tile, tile));
+                            let label_rect = egui::Rect::from_min_size(egui::pos2(rect.min.x, rect.min.y + tile), egui::vec2(tile, label_h));
                             let sel = self.selected == Some(h.id);
-                            let bg = if sel { egui::Color32::from_rgb(60, 90, 140) } else if resp.hovered() { egui::Color32::from_gray(70) } else { egui::Color32::from_gray(40) };
-                            ui.painter().rect_filled(rect.expand(2.0), 4.0, bg);
+                            let hov = resp.hovered();
                             if let Some(t) = &h.thumb {
                                 if let Some(st) = self.tex(t, tile <= 200.0) {
                                     egui::Image::from_texture(st).paint_at(ui, img_rect);
                                 }
                             } else {
-                                ui.painter().text(img_rect.center(), egui::Align2::CENTER_CENTER, "no preview", egui::FontId::proportional(12.0), egui::Color32::GRAY);
+                                ui.painter().text(img_rect.center(), egui::Align2::CENTER_CENTER, "no preview", theme::body(), p.muted);
                             }
-                            let font = egui::FontId::proportional(12.0);
-                            let galley = ui.painter().layout(h.name.clone(), font, egui::Color32::LIGHT_GRAY, tile);
-                            let clip = egui::Rect::from_min_size(egui::pos2(rect.min.x, rect.min.y + tile + 2.0), egui::vec2(tile, label_h - 2.0));
-                            ui.painter().with_clip_rect(clip).galley(clip.min, galley, egui::Color32::LIGHT_GRAY);
+                            let (fg, frame_col) = if sel {
+                                ui.painter().rect_filled(label_rect, 0.0, p.accent);
+                                (p.on_accent, p.accent)
+                            } else if hov {
+                                ui.painter().rect_filled(label_rect, 0.0, p.field);
+                                (p.text, p.muted)
+                            } else {
+                                (p.text, p.line)
+                            };
+                            ui.painter().rect_stroke(rect, 0.0, egui::Stroke::new(1.0, frame_col), egui::StrokeKind::Inside);
+                            let name = if sel { format!("▸ {}", h.name) } else { h.name.clone() };
+                            ui.painter().with_clip_rect(label_rect.shrink2(egui::vec2(5.0, 0.0))).text(
+                                egui::pos2(label_rect.left() + 5.0, label_rect.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                name,
+                                theme::body(),
+                                fg,
+                            );
                             let resp = resp.on_hover_text(&h.rel);
                             if resp.clicked() {
                                 clicked = Some((h.id, false));
@@ -702,8 +758,12 @@ impl eframe::App for App {
                                 drag_out = Some((self.abs(&h.rel), small));
                             }
                             resp.context_menu(|ui| {
+                                ui.spacing_mut().item_spacing.y = 0.0;
                                 for (label, a) in [("Open", Action::Open), ("Open in F3D", Action::F3d), ("Show in Explorer", Action::Reveal), ("Copy path", Action::CopyPath), ("Copy file", Action::CopyFile)] {
-                                    if ui.button(label).clicked() {
+                                    if matches!(a, Action::F3d) && self.f3d.is_none() {
+                                        continue;
+                                    }
+                                    if widgets::menu_row(ui, false, label, "", 170.0).clicked() {
                                         pending = Some((h.rel.clone(), a));
                                         ui.close();
                                     }
