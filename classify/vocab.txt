@@ -1,0 +1,372 @@
+# glbshelf AI tag vocabulary. Edit freely, then run classify.py again (re-scoring is fast).
+#
+#   label: parent, parent      the label becomes ai:<label> (spaces -> -), parents are added when it matches
+#   tag = prompt text          use a short tag name with a longer description (any section)
+#   [section]                  objects -> ai:<label>, several may match
+#                              material -> material:<label>, form -> form:<label>: only the best one or two
+#   #                          comment
+#
+# Labels are read as "a 3D model of a <label>", so plain nouns work best.
+
+[objects]
+# --- furniture
+chair: furniture
+office chair: chair, furniture
+stool: furniture
+bench: furniture
+sofa: furniture
+armchair: chair, furniture
+table: furniture
+desk: furniture
+coffee table: table, furniture
+shelf: furniture
+bookshelf: shelf, furniture
+cabinet: furniture
+filing cabinet: cabinet, furniture
+locker: cabinet, furniture
+drawer: furniture
+wardrobe: furniture
+bed: furniture
+mattress: bed, furniture
+pillow: bedding
+blanket: bedding
+rug: decor
+curtain: decor
+counter: furniture, kitchen
+kitchen cabinet: cabinet, furniture, kitchen
+sink: bathroom, plumbing
+toilet: bathroom, plumbing
+bathtub: bathroom
+shower: bathroom
+mirror: decor
+picture frame: decor
+painting: decor
+poster: decor
+clock: decor
+vase: decor
+potted plant: plant, decor
+candle: light, decor
+fireplace: furniture, building part
+# --- building parts
+door: building part
+window: building part
+wall: building part
+floor tile: building part
+ceiling panel: building part
+staircase: building part
+ladder: building part
+railing: building part
+pillar: building part
+beam: building part
+roof: building part
+fence: building part
+gate: building part
+wall panel: building part
+vent: building part, ventilation
+air duct: ventilation
+pipe: plumbing
+valve: plumbing
+cable: electrical
+electrical box: electrical
+power outlet: electrical
+light switch: electrical
+fuse box: electrical
+generator: machine, electrical
+battery: electrical
+# --- lights
+lamp: light
+ceiling light: light
+desk lamp: lamp, light
+street lamp: light
+flashlight: tool, light
+light bulb: light
+# --- electronics / computers
+computer: electronics
+computer monitor: electronics
+keyboard: electronics
+computer mouse: electronics
+laptop: electronics
+server rack: electronics, computer
+television: electronics
+radio: electronics
+telephone: electronics
+speaker: electronics
+headphones: electronics
+camera: electronics
+security camera: electronics
+circuit board: electronics
+antenna: electronics
+satellite dish: electronics, antenna
+control panel: electronics, machine
+device = a boxy electronic device: electronics
+metal grate: building part
+button: electronics
+lever: machine
+screen: electronics
+printer: electronics
+microwave: appliance, kitchen
+refrigerator: appliance, kitchen
+stove: appliance, kitchen
+washing machine: appliance
+vending machine: machine
+arcade machine: machine, electronics
+# --- machines / industrial / lab
+machine: machine
+engine: machine
+turbine: machine
+pump: machine, plumbing
+conveyor: machine
+robot: machine, character
+drone: machine
+crane: machine
+forklift: vehicle, machine
+lab equipment: science
+microscope: science
+test tube: science
+beaker: science, container
+centrifuge: science, machine
+gas canister: container
+fire extinguisher: safety
+first aid kit: medical
+syringe: medical
+pill bottle: medical, container
+stretcher: medical
+hazard sign: sign, safety
+# --- containers / clutter
+box: container
+cardboard box: box, container
+crate: container
+wooden crate: crate, container
+barrel: container
+bucket: container
+trash can: container
+trash bag: trash
+garbage: trash
+bottle: container
+jar: container
+can: container
+cup: container, kitchen
+mug: cup, container, kitchen
+bowl: container, kitchen
+plate: kitchen
+pot: kitchen, container
+pan: kitchen
+basket: container
+bag: container
+backpack: bag, container
+suitcase: container
+toolbox: container, tool
+pallet: industrial
+sack: container
+# --- tools
+tool: tool
+wrench: tool
+hammer: tool
+screwdriver: tool
+saw: tool
+axe: tool, weapon
+shovel: tool
+pickaxe: tool
+crowbar: tool, weapon
+drill: tool
+pliers: tool
+broom: tool
+mop: tool
+fishing rod: tool
+key: tool
+keycard: tool
+pen: stationery
+pencil: stationery
+book: stationery
+notebook: stationery
+paper: stationery
+clipboard: stationery
+envelope: stationery
+map: stationery
+scissors: tool, stationery
+tape: tool
+rope: tool
+chain: industrial
+# --- weapons
+gun: weapon
+pistol: gun, weapon
+rifle: gun, weapon
+shotgun: gun, weapon
+knife: weapon
+sword: weapon
+spear: weapon
+bow: weapon
+grenade: weapon
+explosive: weapon
+shield: weapon, armor
+ammunition: weapon
+# --- clothing / wearables
+hat: clothing
+helmet: clothing, armor
+mask: clothing
+glasses: clothing
+shirt: clothing
+jacket: clothing
+pants: clothing
+shoe: clothing
+boot: clothing
+glove: clothing
+armor: clothing, armor
+hazmat suit: clothing
+# --- food
+food: food
+fruit: food
+apple: fruit, food
+banana: fruit, food
+vegetable: food
+bread: food
+sandwich: food
+pizza: food
+meat: food
+fish: food, animal
+cheese: food
+cake: food
+cookie: food
+candy: food
+soda can: can, drink, container
+drink: drink
+coffee: drink
+# --- nature
+tree: plant, nature
+pine tree: tree, plant, nature
+dead tree: tree, plant, nature
+tree stump: plant, nature
+log: wood, nature
+branch: plant, nature
+bush: plant, nature
+grass: plant, nature
+flower: plant, nature
+mushroom: plant, nature
+cactus: plant, nature
+rock: nature
+boulder: rock, nature
+cliff: rock, nature, terrain
+terrain: terrain
+mountain: terrain
+water: nature
+snow: nature
+crystal: nature
+# --- creatures / characters
+person: character
+human body: character
+character: character
+hand: body part
+arm: body part
+head: body part
+skeleton: character
+skull: body part
+monster: creature, character
+alien: creature, character
+zombie: creature, character
+dog: animal, creature
+puppy: dog, animal, creature
+cat: animal, creature
+bird: animal, creature
+insect: animal, creature
+spider: animal, creature
+rat: animal, creature
+deer: animal, creature
+bear: animal, creature
+fish creature: animal, creature
+slime: creature
+plush toy: toy
+toy: toy
+doll: toy
+ball: toy
+# --- vehicles
+vehicle: vehicle
+car: vehicle
+truck: vehicle
+van: vehicle
+bus: vehicle
+motorcycle: vehicle
+bicycle: vehicle
+boat: vehicle
+airplane: vehicle
+helicopter: vehicle
+spaceship: vehicle
+train: vehicle
+cart: vehicle
+wheel: vehicle part
+tire: vehicle part
+# --- buildings / places
+house: building
+cabin: building, house
+shed: building
+tent: building
+tower: building
+bridge: structure
+building: building
+room: interior
+hallway: interior
+cave: terrain
+ruins: building
+scaffolding: structure
+platform: structure
+elevator: machine, building part
+# --- misc shapes / effects
+sign: sign
+text: sign
+logo: sign
+arrow: sign
+flag: decor
+trophy: decor
+statue: decor
+coin: valuable
+gem: valuable
+gold bar: valuable
+money: valuable
+card: stationery
+dice: toy
+musical instrument: instrument
+guitar: instrument
+piano: instrument
+drum: instrument
+coffin: decor
+gravestone: decor
+debris: trash
+broken pieces: trash, debris
+decal: flat
+flat plane: flat
+particle effect: effect
+smoke: effect
+fire: effect
+explosion: effect
+hologram: effect
+sphere: shape
+cube: shape
+cylinder: shape
+
+[material]
+metal
+wood
+plastic
+glass
+fabric
+leather
+paper
+cardboard
+concrete
+stone
+brick
+rubber
+ceramic
+fur = animal fur
+skin = human skin
+food
+rusty metal
+painted metal
+
+[form]
+handheld = a small handheld object
+furniture = a piece of furniture
+structure = a large structure or building
+creature = a character or creature
+flat = a flat surface or plane
+modular = a modular wall or floor building piece
+pile = a pile of clutter

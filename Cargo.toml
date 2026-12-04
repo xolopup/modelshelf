@@ -1,0 +1,20 @@
+[package]
+name = "glbshelf"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+bytemuck = { version = "1.25.2", features = ["derive"] }
+clipboard-win = "5.4.3"
+drag = "2.1.1"
+eframe = "0.38.0"
+glam = "0.34.3"
+gltf = { version = "1.4.1", default-features = false, features = ["import", "utils", "names", "extras", "KHR_materials_emissive_strength"] }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
+pollster = "1.0.3"
+rayon = "1.12.0"
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+serde_json = "1.0.154"
+walkdir = "2.5.1"
+wgpu = "30.0.2"
