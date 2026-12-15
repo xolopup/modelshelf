@@ -1,0 +1,108 @@
+//! A model's original texture files, listed by whatever exported it.
+//! A `modelshelf-textures.json` in the model's folder or any folder above it holds
+//! `{"base": "<texture folder, relative to the json>", "models": {"<model path without extension>": [[file, role, note], ...]}}`.
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+pub const MANIFEST: &str = "modelshelf-textures.json";
+
+/// Roles in display order: (key in the json, heading, explanation).
+pub const ROLES: [(&str, &str, &str); 4] = [
+    ("used", "In this model", "The original files of the textures embedded in the model."),
+    ("material", "Also in its materials", "The game's material uses these too, but the model file has no place for them (masks, noise, detail maps)."),
+    ("swap", "Swaps", "The game can put these on this model: variants, damage states, skins."),
+    ("similar", "Similar names", "A guess: files next to this model's textures with a matching name."),
+];
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Texture {
+    pub path: PathBuf,
+    /// index into `ROLES`
+    pub role: usize,
+    /// where it comes from (material, blueprint, script field)
+    pub note: String,
+}
+
+type Lists = HashMap<String, Vec<Texture>>;
+
+/// Parsed manifests, read again when the file changes.
+#[derive(Default)]
+pub struct Manifests(HashMap<PathBuf, (Option<SystemTime>, Lists)>);
+
+impl Manifests {
+    /// The textures listed for a model, in role order. Files that are gone are left out.
+    pub fn textures(&mut self, model: &Path) -> Vec<Texture> {
+        for dir in model.ancestors().skip(1) {
+            let file = dir.join(MANIFEST);
+            let Ok(meta) = std::fs::metadata(&file) else { continue };
+            let mtime = meta.modified().ok();
+            if self.0.get(&file).is_none_or(|(t, _)| *t != mtime) {
+                let lists = std::fs::read_to_string(&file).ok().and_then(|s| parse(&s, dir)).unwrap_or_else(|| {
+                    eprintln!("warning: {} is not valid", file.display());
+                    Lists::new()
+                });
+                self.0.insert(file.clone(), (mtime, lists));
+            }
+            let key = model.strip_prefix(dir).map(|r| key(&r.with_extension("").to_string_lossy())).unwrap_or_default();
+            if let Some(v) = self.0[&file].1.get(&key) {
+                return v.iter().filter(|t| t.path.is_file()).cloned().collect();
+            }
+        }
+        vec![]
+    }
+}
+
+fn key(rel: &str) -> String {
+    rel.replace('\\', "/").to_lowercase()
+}
+
+fn parse(text: &str, dir: &Path) -> Option<Lists> {
+    let v: serde_json::Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
+    let base = dir.join(v["base"].as_str().unwrap_or("."));
+    let base = dunce::canonicalize(&base).unwrap_or(base);
+    let mut out = Lists::new();
+    for (model, list) in v["models"].as_object()? {
+        let mut t: Vec<Texture> = list
+            .as_array()?
+            .iter()
+            .filter_map(|r| {
+                let role = r[1].as_str().unwrap_or("used");
+                Some(Texture {
+                    path: base.join(r[0].as_str()?.replace('/', "\\")),
+                    role: ROLES.iter().position(|x| x.0 == role)?,
+                    note: r[2].as_str().unwrap_or("").to_string(),
+                })
+            })
+            .collect();
+        t.sort_by_key(|t| t.role);
+        out.insert(key(model), t);
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_manifest_above_the_model() {
+        let root = std::env::temp_dir().join(format!("modelshelf-textures-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("models/props")).unwrap();
+        std::fs::create_dir_all(root.join("tex")).unwrap();
+        for f in ["a.png", "a_red.png"] {
+            std::fs::write(root.join("tex").join(f), b"x").unwrap();
+        }
+        std::fs::write(
+            root.join("models").join(MANIFEST),
+            r#"{"base":"../tex","models":{"props/Chair.v2":[["a_red.png","swap","BP_Chair"],["a.png","used",""],["gone.png","used",""]]}}"#,
+        )
+        .unwrap();
+        let mut m = Manifests::default();
+        let t = m.textures(&root.join("models/props/chair.v2.glb"));
+        let names: Vec<_> = t.iter().map(|t| (t.path.file_name().unwrap().to_string_lossy().to_string(), ROLES[t.role].0)).collect();
+        assert_eq!(names, [("a.png".to_string(), "used"), ("a_red.png".to_string(), "swap")]);
+        assert!(m.textures(&root.join("models/props/table.glb")).is_empty());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}

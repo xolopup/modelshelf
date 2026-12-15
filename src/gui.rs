@@ -1,7 +1,7 @@
 //! egui browser in the Avipack TUI look: search box, tag chips, thumbnail grid, details panel.
 use crate::index::{Event, Library};
 use crate::theme::{self, Palette};
-use crate::{ai, db, index, widgets};
+use crate::{ai, db, index, textures, widgets};
 use std::sync::atomic::{AtomicBool, Ordering};
 use anyhow::Result;
 use eframe::egui;
@@ -77,7 +77,15 @@ struct App {
     search_focused: bool,
     /// show every clip name in the details panel
     all_clips: bool,
+    manifests: textures::Manifests,
+    /// original texture files of the selected model
+    textures: Vec<textures::Texture>,
+    /// show every texture in the details panel
+    all_textures: bool,
 }
+
+/// Textures listed per group before "Show all".
+const TEXTURES_SHOWN: usize = 6;
 
 #[derive(Clone)]
 struct Sugg {
@@ -145,6 +153,9 @@ impl App {
             sugg_closed: None,
             search_focused: false,
             all_clips: false,
+            manifests: Default::default(),
+            textures: vec![],
+            all_textures: false,
         }
     }
 
@@ -166,7 +177,9 @@ impl App {
     fn select(&mut self, id: i64) {
         self.selected = Some(id);
         self.all_clips = false;
+        self.all_textures = false;
         self.detail = db::detail(&self.conn, id).ok().flatten();
+        self.textures = self.detail.as_ref().map(|d| self.manifests.textures(Path::new(&d.path))).unwrap_or_default();
     }
 
     fn reload_roots(&mut self) {
@@ -376,7 +389,75 @@ impl App {
     fn tex(&mut self, thumb: &str, small: bool) -> Option<egui::load::SizedTexture> {
         let name = if small { format!("{thumb}.s.jpg") } else { format!("{thumb}.jpg") };
         let path = self.thumbs.join(&name);
-        self.cache.get(name, path, self.frame_no)
+        self.cache.get(name, path, None, self.frame_no)
+    }
+
+    /// "Textures" in the details panel: the original files, grouped by how they belong to the model.
+    fn textures_section(&mut self, ui: &mut egui::Ui, p: &Palette, pending: &mut Option<(String, Action)>, drag_out: &mut Option<(PathBuf, Option<PathBuf>)>) {
+        let list = self.textures.clone();
+        if list.is_empty() {
+            return;
+        }
+        let tip = "The original image files, also the ones that aren't embedded in the model. Drag any of them out, double-click to open, or right-click for more.";
+        widgets::section(ui, &format!("Textures · {}", list.len()), Some(tip), |ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            let mut hidden = false;
+            for (k, (_, title, about)) in textures::ROLES.iter().enumerate() {
+                let group: Vec<_> = list.iter().filter(|t| t.role == k).collect();
+                if group.is_empty() {
+                    continue;
+                }
+                ui.add_space(2.0);
+                ui.label(egui::RichText::new(format!("{title} · {}", group.len())).color(p.muted)).on_hover_text(*about);
+                hidden |= group.len() > TEXTURES_SHOWN;
+                let shown = if self.all_textures { group.len() } else { TEXTURES_SHOWN };
+                for t in group.into_iter().take(shown) {
+                    let path = t.path.to_string_lossy().to_string();
+                    let name = t.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                    let pic = self.cache.get(path.clone(), t.path.clone(), Some(256), self.frame_no);
+                    let r = widgets::image_row(ui, pic, &name, &t.note).on_hover_ui(|ui| {
+                        if let Some(pic) = pic {
+                            ui.add(egui::Image::from_texture(pic));
+                        }
+                        ui.label(&path);
+                        if !t.note.is_empty() {
+                            ui.label(egui::RichText::new(&t.note).color(p.muted));
+                        }
+                    });
+                    if r.drag_started_by(egui::PointerButton::Primary) {
+                        *drag_out = Some((t.path.clone(), None));
+                    }
+                    if r.double_clicked() {
+                        *pending = Some((path.clone(), Action::Open));
+                    }
+                    r.context_menu(|ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        for (label, a) in [("Open", Action::Open), ("Show in Explorer", Action::Reveal), ("Copy path", Action::CopyPath), ("Copy file", Action::CopyFile)] {
+                            if widgets::menu_row(ui, false, label, "", 170.0).clicked() {
+                                *pending = Some((path.clone(), a));
+                                ui.close();
+                            }
+                        }
+                    });
+                }
+            }
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                if widgets::button(ui, "Copy all files").on_hover_text("Then paste them in a folder").clicked() {
+                    let files: Vec<String> = list.iter().map(|t| t.path.to_string_lossy().to_string()).collect();
+                    self.status = match copy_files_to_clipboard(&files) {
+                        Ok(()) => format!("√ {} textures copied - paste them in a folder", files.len()),
+                        Err(e) => format!("error: {e}"),
+                    };
+                }
+                if hidden {
+                    let label = if self.all_textures { "Show fewer" } else { "Show all" };
+                    if widgets::ghost(ui, label).clicked() {
+                        self.all_textures = !self.all_textures;
+                    }
+                }
+            });
+        });
     }
 
     /// Suggestions for the word at the end of the query.
@@ -588,7 +669,7 @@ impl App {
                     Ok("√ path copied".into())
                 }
                 Action::CopyFile => {
-                    copy_file_to_clipboard(&p)?;
+                    copy_files_to_clipboard(&[p.to_string_lossy().to_string()])?;
                     Ok("√ file copied - paste it in Explorer or Resonite".into())
                 }
             }
@@ -664,10 +745,10 @@ fn find_f3d() -> Option<PathBuf> {
     c.into_iter().find(|p| p.is_file())
 }
 
-fn copy_file_to_clipboard(p: &Path) -> Result<()> {
+fn copy_files_to_clipboard(files: &[String]) -> Result<()> {
     use clipboard_win::{formats, Clipboard, Setter};
     let _clip = Clipboard::new_attempts(10).map_err(|e| anyhow::anyhow!("clipboard: {e}"))?;
-    formats::FileList.write_clipboard(&[p.to_string_lossy().to_string()]).map_err(|e| anyhow::anyhow!("clipboard: {e}"))?;
+    formats::FileList.write_clipboard(files).map_err(|e| anyhow::anyhow!("clipboard: {e}"))?;
     Ok(())
 }
 
@@ -933,6 +1014,7 @@ impl eframe::App for App {
                         });
                     }
                 });
+                self.textures_section(ui, &p, &mut pending, &mut drag_out);
                 widgets::section(ui, "Model", None, |ui| {
                     egui::Grid::new("stats").num_columns(2).spacing(egui::vec2(12.0, 5.0)).show(ui, |ui| {
                         let row = |ui: &mut egui::Ui, k: &str, v: String| {
@@ -1190,27 +1272,32 @@ impl eframe::App for App {
     }
 }
 
-/// Decodes thumbnail JPEGs on worker threads and keeps a bounded set of GPU textures.
+/// Decodes thumbnails and texture previews on worker threads and keeps a bounded set of GPU textures.
 struct ThumbCache {
     tex: HashMap<String, (egui::TextureHandle, u64)>,
     pending: HashSet<String>,
     failed: HashSet<String>,
-    req: mpsc::Sender<(String, PathBuf)>,
+    req: mpsc::Sender<(String, PathBuf, Option<u32>)>,
     done: mpsc::Receiver<(String, Option<egui::ColorImage>)>,
 }
 
 impl ThumbCache {
     fn new() -> Self {
-        let (req, req_rx) = mpsc::channel::<(String, PathBuf)>();
+        let (req, req_rx) = mpsc::channel::<(String, PathBuf, Option<u32>)>();
         let (done_tx, done) = mpsc::channel();
         let req_rx = Arc::new(Mutex::new(req_rx));
         for _ in 0..4 {
             let (rx, tx) = (req_rx.clone(), done_tx.clone());
             std::thread::spawn(move || loop {
                 let job = rx.lock().unwrap().recv();
-                let Ok((key, path)) = job else { return };
+                let Ok((key, path, max)) = job else { return };
                 let img = image::open(&path).ok().map(|im| {
-                    let im = im.to_rgba8();
+                    let im = match max {
+                        // a texture: shrink it, and ignore its alpha, which often holds a mask
+                        Some(m) if im.width().max(im.height()) > m => image::DynamicImage::from(im.to_rgb8()).thumbnail(m, m).to_rgba8(),
+                        Some(_) => image::DynamicImage::from(im.to_rgb8()).to_rgba8(),
+                        None => im.to_rgba8(),
+                    };
                     egui::ColorImage::from_rgba_unmultiplied([im.width() as usize, im.height() as usize], im.as_raw())
                 });
                 if tx.send((key, img)).is_err() {
@@ -1221,14 +1308,15 @@ impl ThumbCache {
         Self { tex: HashMap::new(), pending: HashSet::new(), failed: HashSet::new(), req, done }
     }
 
-    fn get(&mut self, key: String, path: PathBuf, frame: u64) -> Option<egui::load::SizedTexture> {
+    /// `max`: shrink to this many pixels (for texture files; thumbnails are small already).
+    fn get(&mut self, key: String, path: PathBuf, max: Option<u32>, frame: u64) -> Option<egui::load::SizedTexture> {
         if let Some((h, f)) = self.tex.get_mut(&key) {
             *f = frame;
             return Some(egui::load::SizedTexture::from_handle(h));
         }
         if !self.pending.contains(&key) && !self.failed.contains(&key) {
             self.pending.insert(key.clone());
-            let _ = self.req.send((key, path));
+            let _ = self.req.send((key, path, max));
         }
         None
     }

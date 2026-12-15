@@ -6,6 +6,7 @@ mod items;
 mod model;
 mod render;
 mod tags;
+mod textures;
 mod theme;
 mod widgets;
 
@@ -29,6 +30,7 @@ const USAGE: &str = "modelshelf - thumbnails, tags and search for folders of 3D 
   modelshelf setup-ai                install the AI tagger (Python venv + PyTorch, about 5 GB)
   modelshelf classify                re-run the AI tagger, e.g. after editing the word list
   modelshelf search QUERY...         print matching file paths
+  modelshelf textures MODEL          list a model's original texture files (see README)
 
   --library DIR                    where the index lives (default: MODELSHELF_HOME, else %LOCALAPPDATA%\\modelshelf)
 
@@ -146,6 +148,13 @@ fn main() -> Result<()> {
                 println!("{}", h.path);
             }
             eprintln!("{} matches", hits.len());
+            Ok(())
+        }
+        "textures" => {
+            let model = std::path::absolute(rest.join(" "))?;
+            for t in textures::Manifests::default().textures(&model) {
+                println!("{}\t{}\t{}", textures::ROLES[t.role].0, t.path.display(), t.note);
+            }
             Ok(())
         }
         "help" => {

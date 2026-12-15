@@ -296,6 +296,36 @@ pub fn list_row(ui: &mut Ui, selected: bool, text: &str, note: &str, width: f32,
     resp
 }
 
+/// Side of the picture in an `image_row`.
+pub const PREVIEW: f32 = 40.0;
+
+/// A draggable row with a small picture: name on the first line, muted note under it.
+pub fn image_row(ui: &mut Ui, image: Option<egui::load::SizedTexture>, text: &str, note: &str) -> Response {
+    let p = pal(ui);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), PREVIEW + 4.0), Sense::click_and_drag());
+    if !ui.is_rect_visible(rect) {
+        return resp;
+    }
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, 0.0, p.field);
+    }
+    let pic = Rect::from_min_size(rect.min + egui::vec2(2.0, 2.0), egui::vec2(PREVIEW, PREVIEW));
+    if let Some(t) = image {
+        let fit = t.size * (PREVIEW / t.size.max_elem().max(1.0));
+        egui::Image::from_texture(t).paint_at(ui, Rect::from_center_size(pic.center(), fit));
+    }
+    ui.painter().rect_stroke(pic, 0.0, Stroke::new(1.0, p.line), egui::StrokeKind::Outside);
+    let painter = ui.painter().with_clip_rect(rect);
+    let x = pic.right() + 8.0;
+    if note.is_empty() {
+        painter.text(Pos2::new(x, rect.center().y), Align2::LEFT_CENTER, text, theme::body(), p.text);
+    } else {
+        painter.text(Pos2::new(x, rect.center().y - 9.0), Align2::LEFT_CENTER, text, theme::body(), p.text);
+        painter.text(Pos2::new(x, rect.center().y + 9.0), Align2::LEFT_CENTER, note, theme::body(), p.muted);
+    }
+    resp
+}
+
 /// Frame for floating menus: bg fill, 1px line box, hard shadow, square.
 pub fn menu_frame(ui: &Ui) -> egui::Frame {
     let p = pal(ui);

@@ -47,6 +47,7 @@ Windows only. Built with Rust, wgpu and egui.
 **Getting the file**
 - **Drag** a thumbnail out of the window to copy the file into Explorer, Blender, Resonite or any app that takes files.
 - **Files** in the details panel lists every format of the model. Drag any of them out, or right-click for more.
+- **Textures** in the details panel lists the original image files of a model, also swap textures that aren't embedded in it, if its exporter [listed them](#original-textures-optional). Drag them out, or use **Copy all files**.
 - **Double-click** to open the model in [F3D](https://f3d.app) if it's installed, otherwise in the default app.
 - **Right-click** or use the buttons in the details panel: Open, Show in Explorer, Copy path, Copy file (then paste it anywhere).
 - **Command-line search** (`modelshelf search …`) prints matching paths for scripts.
@@ -156,6 +157,7 @@ modelshelf index --force                    # render everything again
 modelshelf setup-ai                         # install the AI tagger (about 5 GB)
 modelshelf classify                         # re-run AI tags after editing the word list
 modelshelf search ai:chair format:fbx       # print matching paths
+modelshelf textures D:\models\chair.glb     # print its original texture files
 ```
 
 `modelshelf index` options:
@@ -179,6 +181,26 @@ modelshelf search ai:chair format:fbx       # print matching paths
 
 If your models come with in-game names, put `items.json` in the library folder as `{"<source asset path>": ["Name", ...]}` and run `modelshelf index --force`. The names become `item:` tags. The key is the `source_asset` value in a glTF file's `asset.extras`.
 
+### Original textures (optional)
+
+An exporter can tell modelshelf which image files belong to which model. Put a `modelshelf-textures.json` in the model folder (or any folder above the models):
+
+```json
+{
+  "base": "../original/textures",
+  "models": {
+    "props/chair": [
+      ["wood/chair.png", "used", "material Chair"],
+      ["wood/chair_red.png", "swap", "blueprint BP_Chair"]
+    ]
+  }
+}
+```
+
+- `base` is the texture folder, relative to the json file. Model names are paths from the json file, without the extension.
+- Each texture has a file, a role and a note. Roles: `used` (embedded in the model), `material` (its material uses it too), `swap` (the game can put it on the model), `similar` (a guess by name).
+- The file is read when you select a model, so no new indexing is needed after a change.
+
 ## Project layout
 
 | Path | Contents |
@@ -189,6 +211,7 @@ If your models come with in-game names, put `items.json` in the library folder a
 | `src/render.rs` | wgpu thumbnail renderer |
 | `src/ai.rs` | AI tagger setup and runs (Python venv in the library) |
 | `src/tags.rs` | automatic tags |
+| `src/textures.rs` | original texture lists (`modelshelf-textures.json`) |
 | `src/db.rs` | SQLite schema, full-text search and the query parser |
 | `src/gui.rs` | the window |
 | `src/theme.rs`, `src/widgets.rs` | Avipack TUI palettes, style and controls |
