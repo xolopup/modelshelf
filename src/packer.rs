@@ -136,7 +136,7 @@ pub struct Packer {
 
 /// Not directly in the system's folder: Resonite has one of its own there.
 pub fn temp_dir() -> PathBuf {
-    std::env::temp_dir().join("modelshelf").join("resonite")
+    std::env::temp_dir().join("assettray").join("resonite")
 }
 
 impl Packer {
@@ -228,7 +228,7 @@ mod tests {
     const LONG: Duration = Duration::from_secs(60);
 
     fn dir(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("modelshelf-packer-{name}-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("assettray-packer-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         d
     }

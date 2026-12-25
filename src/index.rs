@@ -13,7 +13,7 @@ pub const BG: [u8; 3] = [30, 30, 30];
 pub const THUMB: u32 = 512;
 pub const SMALL: u32 = 192;
 
-/// Where the index, thumbnails and AI tagger live: `--library DIR`, else `MODELSHELF_HOME`, else `%LOCALAPPDATA%\modelshelf`.
+/// Where the index, thumbnails and AI tagger live: `--library DIR`, else `ASSETTRAY_HOME`, else `%LOCALAPPDATA%\assettray`.
 #[derive(Clone)]
 pub struct Library {
     pub dir: PathBuf,
@@ -22,19 +22,9 @@ pub struct Library {
 impl Library {
     pub fn locate(over: Option<PathBuf>) -> Library {
         let dir = over
-            .or_else(|| std::env::var_os("MODELSHELF_HOME").map(PathBuf::from))
-            .or_else(|| {
-                std::env::var_os("LOCALAPPDATA").map(|d| {
-                    let new = PathBuf::from(&d).join("modelshelf");
-                    // the app used to be called glbshelf: take its library along
-                    let old = PathBuf::from(&d).join("glbshelf");
-                    if !new.exists() && old.join("shelf.db").is_file() {
-                        let _ = std::fs::rename(&old, &new);
-                    }
-                    new
-                })
-            })
-            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default().join(".modelshelf"));
+            .or_else(|| ["ASSETTRAY_HOME", OLD_HOME].iter().find_map(std::env::var_os).map(PathBuf::from))
+            .or_else(|| std::env::var_os("LOCALAPPDATA").map(|d| carry_over(Path::new(&d))))
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default().join(".assettray"));
         Library { dir }
     }
     pub fn db(&self) -> PathBuf {
@@ -49,6 +39,22 @@ impl Library {
     pub fn open(&self) -> Result<rusqlite::Connection> {
         std::fs::create_dir_all(self.thumbs())?;
         db::open(&self.db())
+    }
+}
+
+/// The variable had this name when the app did.
+const OLD_HOME: &str = "MODELSHELF_HOME";
+
+/// The library in `%LOCALAPPDATA%`. The app had other names before: a library from then is renamed. While something
+/// still uses it that fails, and it is used where it is until the next start.
+fn carry_over(base: &Path) -> PathBuf {
+    let new = base.join("assettray");
+    if new.join("shelf.db").is_file() {
+        return new;
+    }
+    match ["modelshelf", "glbshelf"].iter().map(|n| base.join(n)).find(|d| d.join("shelf.db").is_file()) {
+        Some(old) if std::fs::rename(&old, &new).is_err() => old,
+        _ => new,
     }
 }
 
@@ -205,7 +211,7 @@ pub fn run(lib: &Library, o: &Opts, sink: &dyn Fn(Event), cancel: &AtomicBool) -
 
     let roots = db::roots(&conn)?;
     if roots.is_empty() {
-        return Ok("No folders yet. Add one with `modelshelf add <folder>` or in the window.".into());
+        return Ok("No folders yet. Add one with `assettray add <folder>` or in the window.".into());
     }
     let mut todo: Vec<Todo> = Vec::new();
     let mut removed = 0;
@@ -236,7 +242,7 @@ pub fn run(lib: &Library, o: &Opts, sink: &dyn Fn(Event), cancel: &AtomicBool) -
             if !e.file_type().is_file() {
                 continue;
             }
-            if r.kinds == db::Kinds::Both && e.file_name().eq_ignore_ascii_case(textures::MANIFEST) {
+            if r.kinds == db::Kinds::Both && textures::MANIFESTS.iter().any(|m| e.file_name().eq_ignore_ascii_case(m)) {
                 manifests.push(p.to_path_buf());
             }
             if r.kinds.sprites() && ext == "json" && e.metadata().is_ok_and(|m| m.len() <= facts::MAX_BYTES) {
@@ -487,6 +493,29 @@ fn save_thumbs(rgba: &[u8], size: u32, base: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn library_from_before_the_new_name() {
+        let base = std::env::temp_dir().join(format!("assettray-library-{}", std::process::id()));
+        let (old, new) = (base.join("modelshelf"), base.join("assettray"));
+        assert_eq!(carry_over(&base), new, "a fresh start");
+        let lib = Library { dir: old.clone() };
+        let c = lib.open().unwrap();
+        c.execute("INSERT INTO user_tags VALUES('k', 'mine')", []).unwrap();
+        assert_eq!(carry_over(&base), old, "a window still has it open");
+        assert!(!new.exists());
+        drop(c);
+        assert_eq!(carry_over(&base), new);
+        assert!(!old.exists());
+        let c = Library { dir: new.clone() }.open().unwrap();
+        assert_eq!(c.query_row("SELECT tag FROM user_tags", [], |r| r.get::<_, String>(0)).unwrap(), "mine");
+        // an old one that comes back later is left alone
+        lib.open().unwrap();
+        assert_eq!(carry_over(&base), new);
+        assert!(old.exists());
+        drop(c);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
 
     /// A changed signature would render every model of every library again.
     #[test]

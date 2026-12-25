@@ -1,6 +1,6 @@
-# modelshelf
+# AssetTray
 
-A searchable shelf for your 3D models. Point modelshelf at the folders that hold your models, and it renders a thumbnail of every model, tags each one, and gives you a fast window to search, filter, and get the file where you need it: drag it into Explorer, Blender or Resonite, copy it, or open it in a viewer.
+A searchable shelf for your 3D models. Point AssetTray at the folders that hold your models, and it renders a thumbnail of every model, tags each one, and gives you a fast window to search, filter, and get the file where you need it: drag it into Explorer, Blender or Resonite, copy it, or open it in a viewer.
 
 It can also hold 2D sprites: images, sprite sheets, GIFs and numbered frame files, and plays them.
 
@@ -13,7 +13,7 @@ Windows only. Built with Rust, wgpu and egui.
 ## Features
 
 **Folders and formats**
-- Add folders with **Add folder…** or by dropping them on the window. They're checked for new, changed and deleted files every time modelshelf starts.
+- Add folders with **Add folder…** or by dropping them on the window. They're checked for new, changed and deleted files every time AssetTray starts.
 - **Formats:** glTF (`.glb`, `.gltf` with separate files, `.vrm`), FBX and OBJ (read by [ufbx](https://github.com/ufbx/ufbx), with materials, textures, skeletons and animations), STL and PLY.
 - **One model, many formats.** Files with the same name in the same folder (`chair.fbx`, `chair.glb`, `chair.obj`) are one model. The top left corner of every thumbnail names its formats, the shown file's first.
   - The thumbnail and details come from the file that tells the most: animations, then skeleton, then textures, then materials. On a tie, the richer format wins (glTF, FBX, OBJ, PLY, STL).
@@ -22,7 +22,7 @@ Windows only. Built with Rust, wgpu and egui.
 - Each folder has a **faces -Z (Unreal)** switch for game exports whose models would otherwise be shown from behind.
 
 **Sprites**
-- Each folder holds models, sprites or both. The default is models, so texture files don't show up as sprites. Select a folder in the **Folders** panel to change it, or use the [command line](#command-line). If a new folder has no models but images, modelshelf says so.
+- Each folder holds models, sprites or both. The default is models, so texture files don't show up as sprites. Select a folder in the **Folders** panel to change it, or use the [command line](#command-line). If a new folder has no models but images, AssetTray says so.
 - A sprite is always its own entry: `chair.png` and `chair.glb` in one folder are two entries, and so are `walk.png` and `walk.gif`.
 - **Numbered frames are one animated sprite.** `walk_01.png`, `walk_02.png`, `walk_03.png` become `walk`, if there are at least 3, no number is missing or used twice, and all images have the same size. Otherwise each file is its own sprite.
 - **Sprite sheets, GIF and APNG** are animated sprites, too. See [where frames come from](#sprite-frames).
@@ -69,7 +69,7 @@ Windows only. Built with Rust, wgpu and egui.
 - **Textures** in the details panel lists the original image files of a model, also swap textures that aren't embedded in it, if its exporter [listed them](#original-textures-optional). Drag them out, or use **Copy all files**.
 - **Double-click** to open the model in [F3D](https://f3d.app) if it's installed, otherwise in the default app. Sprites always open in the default app.
 - **Right-click** or use the buttons in the details panel: Open, Show in Explorer, Copy path, Copy file (then paste it anywhere).
-- **Command-line search** (`modelshelf search …`) prints matching paths for scripts.
+- **Command-line search** (`assettray search …`) prints matching paths for scripts.
 
 **Window**
 - The details panel shows size, triangle count, bones, tags and animation names; for sprites the pixel size, frames and speed, and where those come from.
@@ -94,13 +94,13 @@ cd modelshelf
 cargo build --release
 ```
 
-The program is `target\release\modelshelf.exe`. You can copy it anywhere; it needs no other files.
+The program is `target\release\assettray.exe`. You can copy it anywhere; it needs no other files.
 
 To find it from the Start menu, add a shortcut:
 
 ```powershell
-$s = (New-Object -ComObject WScript.Shell).CreateShortcut("$([Environment]::GetFolderPath('Programs'))\modelshelf.lnk")
-$s.TargetPath = "$PWD\target\release\modelshelf.exe"
+$s = (New-Object -ComObject WScript.Shell).CreateShortcut("$([Environment]::GetFolderPath('Programs'))\AssetTray.lnk")
+$s.TargetPath = "$PWD\target\release\assettray.exe"
 $s.Save()
 ```
 
@@ -108,12 +108,12 @@ $s.Save()
 
 ### First start
 
-1. Open modelshelf.
-2. Click **Add folder…** (or drop a folder on the window). modelshelf finds every model in it and its subfolders and renders them, with a progress bar at the bottom. Thumbnails show up as they are done.
+1. Open AssetTray.
+2. Click **Add folder…** (or drop a folder on the window). AssetTray finds every model in it and its subfolders and renders them, with a progress bar at the bottom. Thumbnails show up as they are done.
 3. Add more folders the same way. They appear in the **Folders** panel on the left; the **Folders** button at the top shows or hides it.
 4. Optional: in the Folders panel, click **Set up AI tags…**. It downloads about 5 GB (PyTorch and the image model) into the library, then tags every model.
 
-Next time you open modelshelf, it checks all folders and processes only what is new or changed.
+Next time you open AssetTray, it checks all folders and processes only what is new or changed.
 
 If a folder holds 2D sprites, select it in the Folders panel and choose **sprites** or **both**.
 
@@ -188,7 +188,7 @@ For Resonite packages:
 - Resonite plays the cells of one image at a steady speed. If frames show for different times, or the last one is held, some of them are in the image more than once. The timing can be rounded a little.
 - The image is at most 4096 pixels wide and high and has at most 1024 cells. Longer animations are shrunk to no less than half their size, then leave out frames. The details panel and the status line say so.
 - Packages and GIFs are made in the background. If a big one isn't ready when you drop it, the app waits for it.
-- They are temporary files in `%TEMP%\modelshelf\resonite`, deleted a day later when modelshelf starts.
+- They are temporary files in `%TEMP%\assettray\resonite`, deleted a day later when AssetTray starts.
 - Resonite doesn't officially support packages made by other programs, so an update of it could break this. GIFs and files are not affected.
 
 ### AI tags
@@ -202,39 +202,41 @@ For Resonite packages:
 
 ### Where things are kept
 
-Everything modelshelf makes lives in one library folder, `%LOCALAPPDATA%\modelshelf`, and never inside your model folders:
+Everything AssetTray makes lives in one library folder, `%LOCALAPPDATA%\assettray`, and never inside your model folders:
 - `shelf.db`: folders, tags and the search index (SQLite)
 - `thumbs\`: thumbnails
 - `ai\`: the Python environment, the classifier script and `vocab.txt`
 
-To use another place, set the `MODELSHELF_HOME` environment variable or pass `--library DIR`. Deleting the folder resets modelshelf completely.
+To use another place, set the `ASSETTRAY_HOME` environment variable or pass `--library DIR`. Deleting the folder resets AssetTray completely.
+
+AssetTray was called modelshelf before. It takes that library along the first time it starts while no old window is open, and still reads `modelshelf-textures.json` and `MODELSHELF_HOME`.
 
 ### Command line
 
 Everything the window does with folders also works from a terminal:
 
 ```powershell
-modelshelf add D:\models\props              # add a folder and process it
-modelshelf add D:\rips\somegame --unreal    # a folder whose models face -Z
-modelshelf add D:\art\effects --sprites     # a folder with sprites (--both: models and sprites)
-modelshelf kind D:\art\effects both         # change what a folder holds: models, sprites or both
-modelshelf folders                          # list folders and how much is in them
-modelshelf remove D:\models\props           # take a folder out (files are untouched)
-modelshelf index                            # process new and changed files in all folders
-modelshelf index --force                    # render everything again
-modelshelf setup-ai                         # install the AI tagger (about 5 GB)
-modelshelf classify                         # re-run AI tags after editing the word list
-modelshelf search ai:chair format:fbx       # print matching paths
-modelshelf textures D:\models\chair.glb     # print its original texture files
-modelshelf frames D:\art\run.png            # print a sprite's frames, clips and timing
-modelshelf frames D:\art\run.png --grid 8x3 --count 20 --fps 10   # correct them (1x1: not an animation)
-modelshelf frames D:\art\run.png --reset    # back to what was detected
-modelshelf resonite D:\art\run.png          # write run.resonitepackage into the current folder
-modelshelf resonite D:\art\hero.png --clip walk --out D:\out   # one clip, into a file or folder
-modelshelf gif D:\art\run.png               # the same as a GIF
+assettray add D:\models\props              # add a folder and process it
+assettray add D:\rips\somegame --unreal    # a folder whose models face -Z
+assettray add D:\art\effects --sprites     # a folder with sprites (--both: models and sprites)
+assettray kind D:\art\effects both         # change what a folder holds: models, sprites or both
+assettray folders                          # list folders and how much is in them
+assettray remove D:\models\props           # take a folder out (files are untouched)
+assettray index                            # process new and changed files in all folders
+assettray index --force                    # render everything again
+assettray setup-ai                         # install the AI tagger (about 5 GB)
+assettray classify                         # re-run AI tags after editing the word list
+assettray search ai:chair format:fbx       # print matching paths
+assettray textures D:\models\chair.glb     # print its original texture files
+assettray frames D:\art\run.png            # print a sprite's frames, clips and timing
+assettray frames D:\art\run.png --grid 8x3 --count 20 --fps 10   # correct them (1x1: not an animation)
+assettray frames D:\art\run.png --reset    # back to what was detected
+assettray resonite D:\art\run.png          # write run.resonitepackage into the current folder
+assettray resonite D:\art\hero.png --clip walk --out D:\out   # one clip, into a file or folder
+assettray gif D:\art\run.png               # the same as a GIF
 ```
 
-`modelshelf index` options:
+`assettray index` options:
 
 | Option | What it does |
 |---|---|
@@ -253,11 +255,11 @@ modelshelf gif D:\art\run.png               # the same as a GIF
 
 ### Item names (optional)
 
-If your models come with in-game names, put `items.json` in the library folder as `{"<source asset path>": ["Name", ...]}` and run `modelshelf index --force`. The names become `item:` tags. The key is the `source_asset` value in a glTF file's `asset.extras`.
+If your models come with in-game names, put `items.json` in the library folder as `{"<source asset path>": ["Name", ...]}` and run `assettray index --force`. The names become `item:` tags. The key is the `source_asset` value in a glTF file's `asset.extras`.
 
 ### Original textures (optional)
 
-An exporter can tell modelshelf which image files belong to which model. Put a `modelshelf-textures.json` in the model folder (or any folder above the models):
+An exporter can tell AssetTray which image files belong to which model. Put an `assettray-textures.json` in the model folder (or any folder above the models):
 
 ```json
 {
@@ -288,7 +290,7 @@ An exporter can tell modelshelf which image files belong to which model. Put a `
 | `src/render.rs` | wgpu thumbnail renderer |
 | `src/ai.rs` | AI tagger setup and runs (Python venv in the library) |
 | `src/tags.rs` | automatic tags |
-| `src/textures.rs` | original texture lists (`modelshelf-textures.json`) |
+| `src/textures.rs` | original texture lists (`assettray-textures.json`) |
 | `src/db.rs` | SQLite schema, full-text search and the query parser |
 | `src/gui.rs` | the window |
 | `src/dragout.rs` | dragging files out: finds the app under the pointer and gives it its file |

@@ -527,7 +527,7 @@ fn package(title: &str, object: &[u8], sheet: &[u8], now: SystemTime) -> Result<
     brotli::BrotliCompress(&mut &object[..], &mut main, &params)?;
     let (image, main_hash, now) = (sha(sheet), sha(&main), iso(now));
     let record = json!({
-        "id": "R-Main", "ownerId": "U-modelshelf", "assetUri": format!("packdb:///{main_hash}"),
+        "id": "R-Main", "ownerId": "U-assettray", "assetUri": format!("packdb:///{main_hash}"),
         "version": {"globalVersion": 0, "localVersion": 0, "lastModifyingUserId": null, "lastModifyingMachineId": null},
         "name": title, "description": null, "recordType": "object", "ownerName": null, "tags": null, "path": null, "thumbnailUri": null,
         "lastModificationTime": now, "creationTime": now, "firstPublishTime": null,
@@ -772,7 +772,7 @@ mod tests {
 
     impl Dir {
         fn new(name: &str) -> Dir {
-            let d = std::env::temp_dir().join(format!("modelshelf-resonite-{name}-{}", std::process::id()));
+            let d = std::env::temp_dir().join(format!("assettray-resonite-{name}-{}", std::process::id()));
             std::fs::create_dir_all(&d).unwrap();
             Dir(d)
         }

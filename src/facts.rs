@@ -677,7 +677,7 @@ mod tests {
 
     #[test]
     fn timing_of_files() {
-        let tmp = std::env::temp_dir().join(format!("modelshelf-facts-{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("assettray-facts-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(tmp.join("sub")).unwrap();
         let info = |dir: &str, i: u32| FileInfo { path: tmp.join(dir).join(format!("W_{i}.png")).to_string_lossy().to_string(), rel: String::new(), ext: "png".into(), bytes: 1, mtime: 0 };

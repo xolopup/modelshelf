@@ -188,7 +188,7 @@ mod tests {
 
     #[test]
     fn plays_the_same() {
-        let dir = std::env::temp_dir().join(format!("modelshelf-gifs-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("assettray-gifs-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("a.png");
         // three frames of 32 x 32: few colours, more than a GIF has, nothing but faint pixels

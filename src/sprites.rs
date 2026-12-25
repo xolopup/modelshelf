@@ -586,7 +586,7 @@ mod tests {
     struct Temp(PathBuf);
     impl Temp {
         fn new(name: &str) -> Temp {
-            let d = std::env::temp_dir().join(format!("modelshelf-{name}-{}", std::process::id()));
+            let d = std::env::temp_dir().join(format!("assettray-{name}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&d);
             std::fs::create_dir_all(&d).unwrap();
             Temp(dunce::canonicalize(d).unwrap())
@@ -616,7 +616,7 @@ mod tests {
         png(&art.join("tex/wood.png"), 4, 4, RED);
         std::fs::write(art.join("chair.obj"), "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").unwrap();
         std::fs::write(art.join("broken.png"), b"no image").unwrap();
-        std::fs::write(art.join(crate::textures::MANIFEST), r#"{"base":"tex","models":{"chair":[["wood.png","used",""]]}}"#).unwrap();
+        std::fs::write(art.join(crate::textures::MANIFESTS[0]), r#"{"base":"tex","models":{"chair":[["wood.png","used",""]]}}"#).unwrap();
 
         let lib = Library { dir: tmp.0.join("lib") };
         let run = || index::run(&lib, &Opts { ai: false, ..Default::default() }, &|_| {}, &AtomicBool::new(false)).unwrap();
@@ -965,7 +965,7 @@ mod tests {
             png(&art.join(f), 4, 4, [0, 0, 255, 255]);
         }
         std::fs::write(art.join("chair.obj"), "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").unwrap();
-        std::fs::write(art.join(crate::textures::MANIFEST), r#"{"base":"tex","models":{"chair":[["wood.png","used",""]]}}"#).unwrap();
+        std::fs::write(art.join(crate::textures::MANIFESTS[0]), r#"{"base":"tex","models":{"chair":[["wood.png","used",""]]}}"#).unwrap();
         let lib = Library { dir: tmp.0.join("lib") };
         let run = || index::run(&lib, &Opts { ai: false, ..Default::default() }, &|_| {}, &AtomicBool::new(false)).unwrap();
         let c = lib.open().unwrap();

@@ -10,7 +10,7 @@ const EDGE: f32 = 5.0;
 const CORNER: f32 = 14.0;
 
 pub fn builder() -> egui::ViewportBuilder {
-    egui::ViewportBuilder::default().with_inner_size([1500.0, 950.0]).with_min_inner_size([900.0, 480.0]).with_title("modelshelf").with_decorations(false)
+    egui::ViewportBuilder::default().with_inner_size([1500.0, 950.0]).with_min_inner_size([900.0, 480.0]).with_title("AssetTray").with_decorations(false)
 }
 
 fn maximized(ui: &Ui) -> bool {

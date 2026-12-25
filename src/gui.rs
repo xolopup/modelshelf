@@ -27,7 +27,7 @@ pub fn run(lib: Library) -> Result<()> {
         ..Default::default()
     };
     eframe::run_native(
-        "modelshelf",
+        "AssetTray",
         opts,
         Box::new(move |cc| {
             theme::apply(&cc.egui_ctx);
@@ -397,7 +397,7 @@ impl App {
         match db::remove_root(&self.conn, id) {
             Ok(thumbs) => {
                 index::delete_thumbs(&self.lib, &thumbs);
-                self.status = "√ folder removed from modelshelf (its files are untouched)".into();
+                self.status = "√ folder removed from AssetTray (its files are untouched)".into();
             }
             Err(e) => self.status = format!("error: {e}"),
         }
@@ -418,7 +418,7 @@ impl App {
     fn folders_panel(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let busy = self.job.is_some();
         touch::scroll_area(ui.ctx()).show(ui, |ui| {
-            widgets::section(ui, "Folders", Some("Folders with 3D models (.glb, .gltf, .vrm, .fbx, .obj, .stl, .ply) or 2D sprites (.png, .gif, .apng). A new folder is searched for models; select it to choose sprites or both. Folders are checked for new and changed files when modelshelf starts and when you add one. You can also drop a folder on the window."), |ui| {
+            widgets::section(ui, "Folders", Some("Folders with 3D models (.glb, .gltf, .vrm, .fbx, .obj, .stl, .ply) or 2D sprites (.png, .gif, .apng). A new folder is searched for models; select it to choose sprites or both. Folders are checked for new and changed files when AssetTray starts and when you add one. You can also drop a folder on the window."), |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 let w = ui.available_width();
                 let roots = self.roots.clone();
@@ -458,7 +458,7 @@ impl App {
                                 let _ = spawn(std::process::Command::new("explorer").arg(&r.path));
                             }
                             if self.confirm_remove == Some(r.id) {
-                                if widgets::primary(ui, "Remove").on_hover_text("Takes it out of modelshelf. The files stay where they are.").clicked() {
+                                if widgets::primary(ui, "Remove").on_hover_text("Takes it out of AssetTray. The files stay where they are.").clicked() {
                                     self.remove_folder(r.id);
                                 }
                                 if widgets::ghost(ui, "Keep").clicked() {
@@ -505,7 +505,7 @@ impl App {
                     }
                 }
             });
-            widgets::section(ui, "Library", Some("Where modelshelf keeps its index, thumbnails and AI tagger. Set MODELSHELF_HOME to move it."), |ui| {
+            widgets::section(ui, "Library", Some("Where AssetTray keeps its index, thumbnails and AI tagger. Set ASSETTRAY_HOME to move it."), |ui| {
                 ui.add(egui::Label::new(egui::RichText::new(self.lib.dir.display().to_string()).color(p.muted)).wrap());
                 if widgets::ghost(ui, "Open").clicked() {
                     let _ = spawn(std::process::Command::new("explorer").arg(&self.lib.dir));

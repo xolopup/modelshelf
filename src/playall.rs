@@ -620,7 +620,7 @@ mod tests {
     }
 
     fn player() -> PlayAll {
-        let dir = std::env::temp_dir().join(format!("modelshelf-playall-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let dir = std::env::temp_dir().join(format!("assettray-playall-{}-{:?}", std::process::id(), std::thread::current().id()));
         std::fs::create_dir_all(&dir).unwrap();
         PlayAll::new(&Library { dir })
     }

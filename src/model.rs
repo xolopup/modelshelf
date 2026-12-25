@@ -5,7 +5,7 @@ use glam::{Mat4, Vec3};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-/// File extensions modelshelf indexes (lower case).
+/// File extensions AssetTray indexes (lower case).
 pub const EXTENSIONS: [&str; 7] = ["glb", "gltf", "vrm", "fbx", "obj", "stl", "ply"];
 
 /// How much a format can carry, used to break ties between same-named files (higher is richer).

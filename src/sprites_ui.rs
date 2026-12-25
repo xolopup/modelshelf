@@ -1016,7 +1016,7 @@ mod tests {
 
     #[test]
     fn hints_at_images() {
-        let base = std::env::temp_dir().join(format!("modelshelf-hint-{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("assettray-hint-{}", std::process::id()));
         let root = |id: i64, dir: &str, file: &str, kinds| {
             let d = base.join(dir);
             std::fs::create_dir_all(&d).unwrap();

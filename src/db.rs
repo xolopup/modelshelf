@@ -71,7 +71,7 @@ fn add_column(c: &Connection, table: &str, col: &str, decl: &str) -> Result<()> 
         return Ok(());
     }
     match c.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {col} {decl};")) {
-        // another modelshelf may have added it just now
+        // another AssetTray may have added it just now
         Err(e) if !there()? => Err(e.into()),
         _ => Ok(()),
     }
@@ -635,7 +635,7 @@ mod tests {
 
     #[test]
     fn upgrade_keeps_everything() {
-        let dir = std::env::temp_dir().join(format!("modelshelf-upgrade-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("assettray-upgrade-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("shelf.db");

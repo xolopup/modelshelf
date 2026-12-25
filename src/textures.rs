@@ -1,11 +1,13 @@
 //! A model's original texture files, listed by whatever exported it.
-//! A `modelshelf-textures.json` in the model's folder or any folder above it holds
+//! A `assettray-textures.json` in the model's folder or any folder above it holds
 //! `{"base": "<texture folder, relative to the json>", "models": {"<model path without extension>": [[file, role, note], ...]}}`.
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-pub const MANIFEST: &str = "modelshelf-textures.json";
+/// Its name, and the one from when the app was called differently.
+pub const MANIFESTS: [&str; 2] = ["assettray-textures.json", OLD];
+const OLD: &str = "modelshelf-textures.json";
 
 /// Roles in display order: (key in the json, heading, explanation).
 pub const ROLES: [(&str, &str, &str); 4] = [
@@ -37,7 +39,7 @@ fn read(file: &Path) -> Lists {
 /// Every texture path (lower case) listed for any model, by the manifests found inside a folder (`inside`)
 /// and those in the folders above it.
 pub fn listed(root: &Path, inside: &[PathBuf]) -> HashSet<String> {
-    let above = root.ancestors().skip(1).map(|d| d.join(MANIFEST)).filter(|f| f.is_file());
+    let above = root.ancestors().skip(1).flat_map(|d| MANIFESTS.map(|m| d.join(m))).filter(|f| f.is_file());
     above
         .chain(inside.iter().cloned())
         .flat_map(|f| read(&f).into_values().flatten())
@@ -53,8 +55,8 @@ pub struct Manifests(HashMap<PathBuf, (Option<SystemTime>, Lists)>);
 impl Manifests {
     /// The textures listed for a model, in role order. Files that are gone are left out.
     pub fn textures(&mut self, model: &Path) -> Vec<Texture> {
-        for dir in model.ancestors().skip(1) {
-            let file = dir.join(MANIFEST);
+        for (dir, name) in model.ancestors().skip(1).flat_map(|d| MANIFESTS.map(|m| (d, m))) {
+            let file = dir.join(name);
             let Ok(meta) = std::fs::metadata(&file) else { continue };
             let mtime = meta.modified().ok();
             if self.0.get(&file).is_none_or(|(t, _)| *t != mtime) {
@@ -103,14 +105,18 @@ mod tests {
 
     #[test]
     fn reads_manifest_above_the_model() {
-        let root = std::env::temp_dir().join(format!("modelshelf-textures-{}", std::process::id()));
+        MANIFESTS.into_iter().for_each(reads);
+    }
+
+    fn reads(name: &str) {
+        let root = std::env::temp_dir().join(format!("assettray-textures-{}", std::process::id()));
         std::fs::create_dir_all(root.join("models/props")).unwrap();
         std::fs::create_dir_all(root.join("tex")).unwrap();
         for f in ["a.png", "a_red.png"] {
             std::fs::write(root.join("tex").join(f), b"x").unwrap();
         }
         std::fs::write(
-            root.join("models").join(MANIFEST),
+            root.join("models").join(name),
             r#"{"base":"../tex","models":{"props/Chair.v2":[["a_red.png","swap","BP_Chair"],["a.png","used",""],["gone.png","used",""]]}}"#,
         )
         .unwrap();
@@ -121,7 +127,7 @@ mod tests {
         assert!(m.textures(&root.join("models/props/table.glb")).is_empty());
         // the same list from inside and from above
         let tex = dunce::canonicalize(root.join("tex")).unwrap().join("a_red.png").to_string_lossy().to_lowercase();
-        assert!(listed(&root, &[root.join("models").join(MANIFEST)]).contains(&tex));
+        assert!(listed(&root, &[root.join("models").join(name)]).contains(&tex));
         assert!(listed(&root.join("models/props"), &[]).contains(&tex));
         std::fs::remove_dir_all(&root).unwrap();
     }

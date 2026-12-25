@@ -1,7 +1,7 @@
-"""modelshelf AI tags: zero-shot classify every model thumbnail with SigLIP 2 (open_clip).
+"""AssetTray AI tags: zero-shot classify every model thumbnail with SigLIP 2 (open_clip).
 
 Image embeddings are stored in shelf.db (ai_embed), so a changed vocab.txt only needs re-scoring.
-Tags go to ai_tags (kept across `modelshelf index` runs) and are copied into tags with source 'ai'.
+Tags go to ai_tags (kept across `assettray index` runs) and are copied into tags with source 'ai'.
 
   python classify.py --db shelf.db --thumbs THUMBS_DIR --vocab vocab.txt [--sample N] [--show TEXT]
 

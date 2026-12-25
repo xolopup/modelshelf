@@ -298,7 +298,7 @@ mod tests {
     #[test]
     fn every_app_gets_its_file() {
         unsafe { OleInitialize(None).unwrap() };
-        let dir = std::env::temp_dir().join(format!("modelshelf-dragout-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("assettray-dragout-{}", std::process::id()));
         let to = dir.join("to");
         std::fs::create_dir_all(&to).unwrap();
         let dir = dunce::canonicalize(&dir).unwrap();
@@ -360,6 +360,6 @@ mod tests {
         assert_eq!(app_of(0, "renderite.renderer.exe"), App::Resonite);
         assert_eq!(app_of(0, "resonite.exe"), App::Resonite);
         assert_eq!(app_of(0, "explorer.exe"), App::Other);
-        assert_eq!(app_of(std::process::id(), "modelshelf.exe"), App::Own);
+        assert_eq!(app_of(std::process::id(), "assettray.exe"), App::Own);
     }
 }

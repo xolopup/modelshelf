@@ -884,7 +884,7 @@ mod tests {
 
     #[test]
     fn loads_for_playing() {
-        let dir = std::env::temp_dir().join(format!("modelshelf-load-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("assettray-load-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let save = |name: &str, im: &RgbaImage| {
