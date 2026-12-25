@@ -15,7 +15,7 @@ Windows only. Built with Rust, wgpu and egui.
 **Folders and formats**
 - Add folders with **Add folder…** or by dropping them on the window. They're checked for new, changed and deleted files every time modelshelf starts.
 - **Formats:** glTF (`.glb`, `.gltf` with separate files, `.vrm`), FBX and OBJ (read by [ufbx](https://github.com/ufbx/ufbx), with materials, textures, skeletons and animations), STL and PLY.
-- **One model, many formats.** Files with the same name in the same folder (`chair.fbx`, `chair.glb`, `chair.obj`) are one model.
+- **One model, many formats.** Files with the same name in the same folder (`chair.fbx`, `chair.glb`, `chair.obj`) are one model. The top left corner of every thumbnail names its formats, the shown file's first.
   - The thumbnail and details come from the file that tells the most: animations, then skeleton, then textures, then materials. On a tie, the richer format wins (glTF, FBX, OBJ, PLY, STL).
   - Every format stays reachable from the details panel.
 - Rendering runs in the background with a progress bar and Cancel, so you can keep browsing while it works.
@@ -33,7 +33,7 @@ Windows only. Built with Rust, wgpu and egui.
 - If a frame of a known animation goes missing later, it stays one entry (and keeps your tags) and gets the tag `incomplete`.
 - In a folder with both, images listed as [original textures](#original-textures-optional) of a model are left out.
 - Thumbnails keep transparency and the original pixels. Images over 512 pixels are shrunk. An animation shows the frame with the most in it, not the whole sheet.
-- The window shows sprites with sharp pixels, enlarged by whole numbers only. A number in the corner of a thumbnail is the frame count.
+- The window shows sprites with sharp pixels, enlarged by whole numbers only. The number in the top right corner of a thumbnail is the frame count.
 - Sprites get the same path, name, format and colour tags as models, plus `animated` or `static`. Clip names can be searched, too. They get no AI tags.
 
 **Thumbnails**

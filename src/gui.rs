@@ -1402,9 +1402,7 @@ impl eframe::App for App {
                             } else {
                                 ui.painter().text(img_rect.center(), egui::Align2::CENTER_CENTER, "no preview", theme::body(), p.muted);
                             }
-                            if h.frames > 1 {
-                                sprites_ui::badge(ui, img_rect, h.frames);
-                            }
+                            sprites_ui::badges(ui, img_rect, &h);
                             let (fg, frame_col) = if sel {
                                 ui.painter().rect_filled(label_rect, 0.0, p.accent);
                                 (p.on_accent, p.accent)

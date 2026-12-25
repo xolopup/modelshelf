@@ -59,14 +59,35 @@ pub fn thumb(ui: &Ui, cache: &mut ThumbCache, thumbs: &Path, name: &str, room: f
     }
 }
 
-/// The number of frames, in the corner of an animation's tile.
-pub fn badge(ui: &Ui, tile: Rect, frames: i64) {
+/// The corners of a tile: file formats on the left, an animation's number of frames on the right.
+pub fn badges(ui: &Ui, tile: Rect, h: &db::Hit) {
     let p = widgets::pal(ui);
-    let g = ui.painter().layout_no_wrap(frames.to_string(), theme::small(), p.text);
-    let size = g.size() + egui::vec2(8.0, 2.0);
-    let r = Rect::from_min_size(tile.right_top() + egui::vec2(-size.x - 4.0, 4.0), size);
-    ui.painter().rect(r, 0.0, p.bg, egui::Stroke::new(1.0, p.line), egui::StrokeKind::Inside);
-    ui.painter().galley(r.min + egui::vec2(4.0, 1.0), g, p.text);
+    let text = |t: String| ui.painter().layout_no_wrap(t, theme::small(), p.text);
+    let pad = egui::vec2(8.0, 2.0);
+    let draw = |g: std::sync::Arc<egui::Galley>, right: bool| {
+        let size = g.size() + pad;
+        let x = if right { tile.right() - size.x - 4.0 } else { tile.left() + 4.0 };
+        let r = Rect::from_min_size(egui::pos2(x, tile.top() + 4.0), size);
+        ui.painter().rect(r, 0.0, p.bg, egui::Stroke::new(1.0, p.line), egui::StrokeKind::Inside);
+        ui.painter().galley(r.min + pad / 2.0, g, p.text);
+        size.x + 4.0
+    };
+    let taken = if h.frames > 1 { draw(text(h.frames.to_string()), true) } else { 0.0 };
+    // formats without room are only counted
+    let room = tile.width() - taken - pad.x - 8.0;
+    for n in (1..=h.formats.len()).rev() {
+        let g = text(format_label(&h.formats, n));
+        if n == 1 || g.size().x <= room {
+            draw(g, false);
+            break;
+        }
+    }
+}
+
+/// The first `n` formats, and how many more there are.
+fn format_label(formats: &[String], n: usize) -> String {
+    let more = formats.len() - n;
+    formats[..n].join(" ") + &if more > 0 { format!(" +{more}") } else { String::new() }
 }
 
 /// The large picture of the details panel, on a checkerboard that shows what is transparent: the whole sheet while its
@@ -852,6 +873,12 @@ fn wake(ctx: &egui::Context) -> impl Fn() + Clone + Send + 'static {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn format_labels() {
+        let f = ["glb", "fbx", "obj"].map(String::from);
+        assert_eq!([3, 2, 1].map(|n| format_label(&f, n)), ["glb fbx obj", "glb fbx +1", "glb +2"]);
+    }
     use egui::{pos2, vec2};
 
     #[test]

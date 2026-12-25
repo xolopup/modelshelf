@@ -333,6 +333,8 @@ pub struct Hit {
     pub frames: i64,
     /// number of files: more than 1 for numbered frames, but 1 for a sheet or GIF
     pub files: i64,
+    /// file formats without the dot, the shown file's first
+    pub formats: Vec<String>,
 }
 
 pub struct Detail {
@@ -520,7 +522,8 @@ pub fn search(c: &Connection, q: &str, limit: usize) -> Result<Vec<Hit>> {
     }
     let sql = format!(
         "SELECT m.id, m.path, m.name, m.thumb, m.kind, coalesce(m.frames, 0),
-           length(m.files) - length(replace(m.files, char(10), '')) + 1 FROM models m {} ORDER BY m.path COLLATE NOCASE LIMIT {limit}",
+           length(m.files) - length(replace(m.files, char(10), '')) + 1,
+           m.format, CASE m.kind WHEN 'model' THEN m.files END FROM models m {} ORDER BY m.path COLLATE NOCASE LIMIT {limit}",
         if wh.is_empty() { String::new() } else { format!("WHERE {}", wh.join(" AND ")) }
     );
     let mut st = c.prepare(&sql)?;
@@ -533,9 +536,25 @@ pub fn search(c: &Connection, q: &str, limit: usize) -> Result<Vec<Hit>> {
             kind: Kind::from_db(&r.get::<_, String>(4)?),
             frames: r.get(5)?,
             files: r.get::<_, Option<i64>>(6)?.unwrap_or(1),
+            formats: formats(r.get::<_, Option<String>>(7)?.unwrap_or_default(), r.get::<_, Option<String>>(8)?.as_deref().unwrap_or_default()),
         })
     })?;
     Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// Each format once: the shown file's, then those of a model's other files (lines of path, tab, bytes).
+fn formats(shown: String, files: &str) -> Vec<String> {
+    let mut all = vec![shown];
+    for line in files.lines() {
+        let path = line.split('\t').next().unwrap_or_default();
+        if let Some(e) = Path::new(path).extension().map(|e| e.to_string_lossy().to_lowercase()) {
+            if !all.contains(&e) {
+                all.push(e);
+            }
+        }
+    }
+    all.retain(|f| !f.is_empty());
+    all
 }
 
 fn tokenize(q: &str) -> Vec<String> {
@@ -587,6 +606,14 @@ fn fts_term(t: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn formats_of_a_tile() {
+        let f = |shown: &str, files| formats(shown.into(), files);
+        assert_eq!(f("glb", "C:\\a\\x.fbx\t9\nC:\\a\\x.GLB\t5\nC:\\b.c\\x.obj\t1\nC:\\b.c\\y.fbx\t1"), ["glb", "fbx", "obj"]);
+        assert_eq!(f("png", ""), ["png"]);
+        assert!(f("", "").is_empty());
+    }
 
     /// The tables exactly as version 2 made them before there were sprites.
     const V2: &str = "CREATE TABLE user_tags(key TEXT NOT NULL, tag TEXT NOT NULL, PRIMARY KEY(key, tag));
