@@ -63,6 +63,7 @@ Windows only. Built with Rust, wgpu and egui.
 
 **Getting the file**
 - **Drag** a thumbnail out of the window to copy the file into Explorer, Blender, Resonite or any app that takes files. An animated sprite gives all its frames.
+- **Touch screens:** swipe to scroll, also over thumbnails; tap to select, press and hold for the menu. Dragging files out needs a mouse: Windows doesn't let a finger do it, so use **Copy file** in the menu.
 - **Files** in the details panel lists every format of the model. Drag any of them out, or right-click for more.
 - **Drag as Resonite:** choose **drag as: Resonite** at the top, and dragging a sprite out gives a `.resonitepackage` instead of image files. Drop it in Resonite and the sprite is there as an object, playing. See [sprites in Resonite](#sprites-in-resonite).
 - **Frames** in the details panel lists the files of an animated sprite. Drag one out to get only that frame.
@@ -281,6 +282,7 @@ An exporter can tell modelshelf which image files belong to which model. Put a `
 | `src/textures.rs` | original texture lists (`modelshelf-textures.json`) |
 | `src/db.rs` | SQLite schema, full-text search and the query parser |
 | `src/gui.rs` | the window |
+| `src/touch.rs` | touch screens: a finger scrolls where a mouse drags files out |
 | `src/sprites_ui.rs` | the window's sprite parts: sharp pictures, play controls, correction form, folder chips, frames list, dragging as Resonite packages |
 | `src/player.rs` | playing one sprite, under the pointer and in the details panel: timing, loading frames, textures |
 | `src/playall.rs` | playing all sprites in view at once |

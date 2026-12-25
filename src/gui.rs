@@ -2,7 +2,7 @@
 use crate::index::{Event, Library};
 use crate::resonite::Sprite;
 use crate::theme::{self, Palette};
-use crate::{ai, db, index, playall, player, sprites, sprites_ui, textures, widgets};
+use crate::{ai, db, index, playall, player, sprites, sprites_ui, textures, touch, widgets};
 use std::sync::atomic::{AtomicBool, Ordering};
 use anyhow::Result;
 use eframe::egui;
@@ -63,6 +63,7 @@ struct App {
     tile: f32,
     frame_no: u64,
     cache: ThumbCache,
+    touch: touch::Touch,
     f3d: Option<PathBuf>,
     /// grid scroll state from the last frame
     scroll_y: f32,
@@ -176,6 +177,7 @@ impl App {
             all_frames: false,
             split_group: None,
             image_hint: Default::default(),
+            touch: Default::default(),
             player: player::Player::new(),
             play_all,
             drag_as,
@@ -412,7 +414,7 @@ impl App {
     /// Left panel: the folders, the AI tagger, the library location.
     fn folders_panel(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let busy = self.job.is_some();
-        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+        touch::scroll_area(ui.ctx()).show(ui, |ui| {
             widgets::section(ui, "Folders", Some("Folders with 3D models (.glb, .gltf, .vrm, .fbx, .obj, .stl, .ply) or 2D sprites (.png, .gif, .apng). A new folder is searched for models; select it to choose sprites or both. Folders are checked for new and changed files when modelshelf starts and when you add one. You can also drop a folder on the window."), |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 let w = ui.available_width();
@@ -969,10 +971,17 @@ impl App {
 }
 
 impl eframe::App for App {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        self.touch.filter(ctx, raw);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.frame_no += 1;
         let ctx = ui.ctx().clone();
         let p = Palette::of(&ctx);
+        if self.touch.waiting() {
+            ctx.request_repaint();
+        }
         let mut pending: Option<(Vec<String>, Action)> = None;
         let mut drag_out: Option<Drag> = None;
         let mut drag_package: Option<(Sprite, Option<PathBuf>)> = None;
@@ -1150,7 +1159,7 @@ impl eframe::App for App {
             };
             let id = self.selected.unwrap_or_default();
             let sprite = d.kind == db::Kind::Sprite;
-            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            touch::scroll_area(ui.ctx()).show(ui, |ui| {
                 if sprite && d.thumb.is_some() {
                     sprites_ui::preview(ui, &mut self.cache, &self.thumbs, &d, &mut self.player, &mut self.fix_form, self.frame_no);
                     if !self.fix_form.shows_sheet(&d) {
@@ -1232,7 +1241,7 @@ impl eframe::App for App {
                             let ext = Path::new(fp).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
                             let shown = fp == &d.path;
                             let note = format!("{}{}", fmt_size(*bytes), if shown { " · shown" } else { "" });
-                            let r = widgets::list_row(ui, false, &format!(".{ext}"), &note, w, egui::Sense::click_and_drag())
+                            let r = widgets::list_row(ui, false, &format!(".{ext}"), &note, w, touch::drag_out(ui.ctx()))
                                 .on_hover_text(format!("{fp}\nDrag it out, or right-click for more"));
                             if r.drag_started_by(egui::PointerButton::Primary) {
                                 drag_out = Some((vec![PathBuf::from(fp)], small.clone()));
@@ -1347,7 +1356,7 @@ impl eframe::App for App {
             let mut clicked: Option<(i64, bool)> = None;
             let row_h = tile + label_h + gap;
             let target = self.scroll_target(&ctx, row_h);
-            let mut area = egui::ScrollArea::vertical().auto_shrink(false);
+            let mut area = touch::scroll_area(&ctx);
             if let Some(y) = target {
                 area = area.vertical_scroll_offset(y);
             }
@@ -1374,7 +1383,7 @@ impl eframe::App for App {
                         ui.spacing_mut().item_spacing.x = gap;
                         for c in 0..cols {
                             let Some(h) = self.hits.get(r * cols + c).cloned() else { break };
-                            let (rect, resp) = ui.allocate_exact_size(egui::vec2(tile, tile + label_h), egui::Sense::click_and_drag());
+                            let (rect, resp) = ui.allocate_exact_size(egui::vec2(tile, tile + label_h), touch::drag_out(&ctx));
                             let img_rect = egui::Rect::from_min_size(rect.min, egui::vec2(tile, tile));
                             let label_rect = egui::Rect::from_min_size(egui::pos2(rect.min.x, rect.min.y + tile), egui::vec2(tile, label_h));
                             let sel = self.selected == Some(h.id);
@@ -1418,8 +1427,9 @@ impl eframe::App for App {
                                 fg,
                             );
                             let resp = resp.on_hover_text(&h.path);
-                            if hov || resp.is_pointer_button_down_on() {
-                                self.drag_as.over(&ctx, &self.conn, &h, resp.is_pointer_button_down_on());
+                            let pressed = resp.is_pointer_button_down_on();
+                            if (hov || pressed) && !touch::on(&ctx) {
+                                self.drag_as.over(&ctx, &self.conn, &h, pressed);
                             }
                             if resp.clicked() {
                                 clicked = Some((h.id, false));

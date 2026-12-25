@@ -308,7 +308,7 @@ pub const PREVIEW: f32 = 40.0;
 /// A draggable row with a small picture: name on the first line, muted note under it.
 pub fn image_row(ui: &mut Ui, image: Option<egui::load::SizedTexture>, text: &str, note: &str) -> Response {
     let p = pal(ui);
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), PREVIEW + 4.0), Sense::click_and_drag());
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), PREVIEW + 4.0), crate::touch::drag_out(ui.ctx()));
     if !ui.is_rect_visible(rect) {
         return resp;
     }

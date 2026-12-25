@@ -16,6 +16,7 @@ mod sprites_ui;
 mod tags;
 mod textures;
 mod theme;
+mod touch;
 mod widgets;
 
 use anyhow::{bail, Result};
