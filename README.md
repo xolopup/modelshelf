@@ -2,11 +2,11 @@
 
 A searchable shelf for your 3D models. Point modelshelf at the folders that hold your models, and it renders a thumbnail of every model, tags each one, and gives you a fast window to search, filter, and get the file where you need it: drag it into Explorer, Blender or Resonite, copy it, or open it in a viewer.
 
-It can also hold 2D sprites: PNG images and numbered frame files. Playing animations is not there yet.
+It can also hold 2D sprites: images, sprite sheets, GIFs and numbered frame files, and plays them.
 
 Windows only. Built with Rust, wgpu and egui.
 
-- **Input:** folders with model files, as many as you like: `.glb`, `.gltf`, `.vrm`, `.fbx`, `.obj`, `.stl`, `.ply`. A folder can hold sprites (`.png`) instead, or both.
+- **Input:** folders with model files, as many as you like: `.glb`, `.gltf`, `.vrm`, `.fbx`, `.obj`, `.stl`, `.ply`. A folder can hold sprites (`.png`, `.gif`, `.apng`) instead, or both.
 - **Processing:** thumbnails, automatic tags and (optionally) AI tags, for new and changed files only.
 - **What you get:** a file browser for 3D models with full-text search, tag filters and many ways to grab a file.
 
@@ -22,16 +22,19 @@ Windows only. Built with Rust, wgpu and egui.
 - Each folder has a **faces -Z (Unreal)** switch for game exports whose models would otherwise be shown from behind.
 
 **Sprites**
-- Each folder holds models, sprites or both. The default is models, so texture files don't show up as sprites. Select a folder in the **Folders** panel to change it, or use the [command line](#command-line). If a new folder has no models but PNG images, modelshelf says so.
-- A sprite is always its own entry: `chair.png` and `chair.glb` in one folder are two entries.
+- Each folder holds models, sprites or both. The default is models, so texture files don't show up as sprites. Select a folder in the **Folders** panel to change it, or use the [command line](#command-line). If a new folder has no models but images, modelshelf says so.
+- A sprite is always its own entry: `chair.png` and `chair.glb` in one folder are two entries, and so are `walk.png` and `walk.gif`.
 - **Numbered frames are one animated sprite.** `walk_01.png`, `walk_02.png`, `walk_03.png` become `walk`, if there are at least 3, no number is missing or used twice, and all images have the same size. Otherwise each file is its own sprite.
+- **Sprite sheets, GIF and APNG** are animated sprites, too. See [where frames come from](#sprite-frames).
+- **Playback:** an animated sprite plays when you rest the pointer on it, and in the details panel when you select it. There you can pause, step through the frames, change the speed (0.25x to 4x, only for looking at it) and choose one of its clips. Space pauses, the left and right arrow keys step, unless you are typing.
+- **Play all**, next to the thumbnail size, plays every animated sprite in view at once. It is off at first and remembered. It uses more memory and processor time, so turn it off if the window gets slow. The tiles stand still while you work in another window. They share up to 256 MB of graphics memory: if many are in view, the long ones leave out frames but keep their speed, and if that is not enough, some keep their still picture.
+- **Corrections:** if the frames are wrong, set columns, rows, number of frames and speed with **Correct frames** in the details panel. They are kept, also when the file is processed again or its folder is removed and added again.
 - **Ungroup** in the details panel splits an animation into single sprites, **Group again** on one of them undoes it.
 - If a frame of a known animation goes missing later, it stays one entry (and keeps your tags) and gets the tag `incomplete`.
 - In a folder with both, images listed as [original textures](#original-textures-optional) of a model are left out.
-- Thumbnails keep transparency and the original pixels. Images over 512 pixels are shrunk. An animation shows the frame with the most in it.
+- Thumbnails keep transparency and the original pixels. Images over 512 pixels are shrunk. An animation shows the frame with the most in it, not the whole sheet.
 - The window shows sprites with sharp pixels, enlarged by whole numbers only. A number in the corner of a thumbnail is the frame count.
-- Sprites get the same path, name, format and colour tags as models, plus `animated` or `static`. They get no AI tags.
-- Not there yet: playback, GIF, sprite sheets.
+- Sprites get the same path, name, format and colour tags as models, plus `animated` or `static`. Clip names can be searched, too. They get no AI tags.
 
 **Thumbnails**
 - Each model is rendered on the GPU from a 3/4 front view, about 30 files a second on a mid-range card.
@@ -68,7 +71,7 @@ Windows only. Built with Rust, wgpu and egui.
 - **Command-line search** (`modelshelf search …`) prints matching paths for scripts.
 
 **Window**
-- The details panel shows size, triangle count, bones, tags and animation names; for sprites the pixel size and frames.
+- The details panel shows size, triangle count, bones, tags and animation names; for sprites the pixel size, frames and speed, and where those come from.
 - Keys: ↑/↓ scroll a row, PgUp/PgDn a page, Home/End jump to the top or bottom.
 - Middle-mouse autoscroll works like in a browser.
 - The look is a terminal-style UI (the Avipack TUI design system): one monospace font, 1px line boxes, square corners and purple for what is selected. Light or dark follows Windows.
@@ -143,6 +146,30 @@ Everything combines, e.g. `ai:chair material:wood -rigged tris<5000`.
 - Double-click to open it in F3D or the default app.
 - Right-click for Open, Show in Explorer, Copy path and Copy file.
 
+### Sprite frames
+
+For each sprite, the first of these that applies tells its frames and their timing:
+
+1. **Your correction**, see below.
+2. **GIF and APNG** files hold their own frames and times. Times of 10 ms or less count as 100 ms, as in browsers.
+3. **A JSON file** in the sprite folder, or directly in one of the two folders above it:
+   - Aseprite exports, with their tags as clips.
+   - TexturePacker exports (also for Phaser 3), including trimmed and rotated frames. Pictures named with the same start and a number (`run_1`, `run_2`) are a clip. An atlas without such names is a still.
+   - Lists that asset packs bring along, whatever their format: anything that names an image next to a frame size, columns and rows, number of frames, speed (`ms` or `fps`), `loop` or `animations`. It only counts if the cells fill the real image exactly. A list can also give the speed of numbered files.
+4. **The file name:** `Sun_strip4.png` is a row of 4 frames.
+5. **Numbered files**, one frame each.
+
+Everything else is a still image. If it looks like a sheet, the correction form starts with a guess, but nothing plays until you confirm it: tilesets and icon sheets look the same.
+
+Without a time of its own, an animation plays at 12 frames a second. A clip that is not meant to repeat holds its last frame for half a second and starts over.
+
+**To correct a sprite**, select it and click **Correct frames** (**Set frames** on a still image), then set the columns and rows of the sheet. The preview shows the whole sheet with lines between the frames and unused cells dimmed. For numbered files, GIF and APNG only the speed can be changed.
+- Set the number of frames if not every cell is one. Without it, empty cells at the end of the last row are left out.
+- 1 column and 1 row means: not an animation. The **Not an animation** button does the same.
+- **Reset** goes back to what was detected.
+- A new grid replaces the clips by one. A new speed alone keeps them.
+- If the image gets another size later, the correction stays, the details panel says so, and the sprite gets the tag `check-frames`. Saving again removes it.
+
 ### AI tags
 
 - **Edit word list** in the Folders panel opens `vocab.txt`:
@@ -178,6 +205,9 @@ modelshelf setup-ai                         # install the AI tagger (about 5 GB)
 modelshelf classify                         # re-run AI tags after editing the word list
 modelshelf search ai:chair format:fbx       # print matching paths
 modelshelf textures D:\models\chair.glb     # print its original texture files
+modelshelf frames D:\art\run.png            # print a sprite's frames, clips and timing
+modelshelf frames D:\art\run.png --grid 8x3 --count 20 --fps 10   # correct them (1x1: not an animation)
+modelshelf frames D:\art\run.png --reset    # back to what was detected
 ```
 
 `modelshelf index` options:
@@ -228,13 +258,17 @@ An exporter can tell modelshelf which image files belong to which model. Put a `
 | `src/main.rs` | command line |
 | `src/index.rs` | library location, folder scanning, grouping same-named files, parallel rendering, progress events |
 | `src/model.rs` | loading every format (glTF, ufbx for FBX/OBJ, STL, PLY), rest-pose skinning, textures, picking the richest file |
-| `src/sprites.rs` | sprites: grouping numbered frames, thumbnails, tags |
+| `src/sprites.rs` | sprites: grouping numbered frames, thumbnails, tags, storing corrections |
+| `src/anim.rs` | frames and clips of a sprite: GIF, APNG, strips, guesses, applying corrections, cutting frames out |
+| `src/facts.rs` | what JSON files say about frames: Aseprite, TexturePacker, pack lists |
 | `src/render.rs` | wgpu thumbnail renderer |
 | `src/ai.rs` | AI tagger setup and runs (Python venv in the library) |
 | `src/tags.rs` | automatic tags |
 | `src/textures.rs` | original texture lists (`modelshelf-textures.json`) |
 | `src/db.rs` | SQLite schema, full-text search and the query parser |
 | `src/gui.rs` | the window |
-| `src/sprites_ui.rs` | the window's sprite parts: sharp pictures, folder chips, frames list |
+| `src/sprites_ui.rs` | the window's sprite parts: sharp pictures, play controls, correction form, folder chips, frames list |
+| `src/player.rs` | playing one sprite, under the pointer and in the details panel: timing, loading frames, textures |
+| `src/playall.rs` | playing all sprites in view at once |
 | `src/theme.rs`, `src/widgets.rs` | Avipack TUI palettes, style and controls |
 | `classify/` | the AI tagger script and default word list (built into the exe) |

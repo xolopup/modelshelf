@@ -2,6 +2,7 @@
 //! A model is all files with the same name in one folder (chair.fbx + chair.glb); its key is that path
 //! without the extension, lower case. User and AI tags are keyed by it, so they survive re-indexing.
 //! Sprites are rows of the same table with kind 'sprite' and prefixed keys (see sprites.rs), so they never meet a model's.
+use crate::{anim, sprites};
 use anyhow::Result;
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
 use std::path::Path;
@@ -45,12 +46,17 @@ pub fn open(path: &Path) -> Result<Connection> {
         CREATE TABLE IF NOT EXISTS user_tags(key TEXT NOT NULL, tag TEXT NOT NULL, PRIMARY KEY(key, tag));
         CREATE TABLE IF NOT EXISTS ai_tags(key TEXT NOT NULL, tag TEXT NOT NULL, score REAL, PRIMARY KEY(key, tag));
         CREATE TABLE IF NOT EXISTS sprite_ungrouped(key TEXT PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS sprite_fix(key TEXT PRIMARY KEY, cols INTEGER, rows INTEGER, count INTEGER, fps REAL,
+            px_w INTEGER NOT NULL, px_h INTEGER NOT NULL);
         CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(name, tags, text, tokenize=\"unicode61 remove_diacritics 2\");",
     )?;
     add_column(&c, "roots", "kinds", "TEXT NOT NULL DEFAULT 'models'")?;
     add_column(&c, "models", "kind", "TEXT NOT NULL DEFAULT 'model'")?;
     for col in ["px_w", "px_h", "frames"] {
         add_column(&c, "models", col, "INTEGER")?;
+    }
+    for col in ["anim", "anim_found"] {
+        add_column(&c, "models", col, "TEXT")?;
     }
     Ok(c)
 }
@@ -214,6 +220,9 @@ pub struct Record<'a> {
     pub px: Option<(u32, u32)>,
     /// sprites: number of frames (1 for a still)
     pub frames: Option<usize>,
+    /// sprites: frames and clips (`Anim::to_text`), and what they were before the user's correction, if there is one
+    pub anim: Option<&'a str>,
+    pub anim_found: Option<&'a str>,
     pub thumb: Option<&'a str>,
     pub error: Option<&'a str>,
     pub source: Option<&'a str>,
@@ -226,20 +235,21 @@ pub fn upsert(c: &Connection, r: &Record) -> Result<()> {
     let count = |n: usize| model.then_some(n as i64);
     let dims = r.dims.map(|d| model.then_some(d));
     c.execute(
-        "INSERT INTO models(path,root_id,rel,name,bytes,mtime,flip,verts,tris,bones,clips,rigged,width,height,depth,thumb,error,source,clip_names,text,key,format,files,sig,kind,px_w,px_h,frames)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28)
+        "INSERT INTO models(path,root_id,rel,name,bytes,mtime,flip,verts,tris,bones,clips,rigged,width,height,depth,thumb,error,source,clip_names,text,key,format,files,sig,kind,px_w,px_h,frames,anim,anim_found)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30)
          ON CONFLICT(key) DO UPDATE SET path=excluded.path,format=excluded.format,files=excluded.files,sig=excluded.sig,
            root_id=excluded.root_id,rel=excluded.rel,name=excluded.name,bytes=excluded.bytes,
            mtime=excluded.mtime,flip=excluded.flip,verts=excluded.verts,tris=excluded.tris,bones=excluded.bones,clips=excluded.clips,
            rigged=excluded.rigged,width=excluded.width,height=excluded.height,depth=excluded.depth,thumb=excluded.thumb,
            error=excluded.error,source=excluded.source,clip_names=excluded.clip_names,text=excluded.text,
-           kind=excluded.kind,px_w=excluded.px_w,px_h=excluded.px_h,frames=excluded.frames",
+           kind=excluded.kind,px_w=excluded.px_w,px_h=excluded.px_h,frames=excluded.frames,
+           anim=excluded.anim,anim_found=excluded.anim_found",
         params![
             r.path, r.root_id, r.rel, r.name, r.bytes as i64, r.mtime, r.flip, count(r.verts), count(r.tris), count(r.bones),
             count(r.clips.len()), r.rigged, dims[0], dims[1], dims[2], r.thumb, r.error, r.source,
             r.clips.join("\n"), r.text, r.key, r.format,
             r.files.iter().map(|(p, b)| format!("{p}\t{b}")).collect::<Vec<_>>().join("\n"), r.sig,
-            r.kind.as_str(), r.px.map(|p| p.0), r.px.map(|p| p.1), r.frames.map(|n| n as i64)
+            r.kind.as_str(), r.px.map(|p| p.0), r.px.map(|p| p.1), r.frames.map(|n| n as i64), r.anim, r.anim_found
         ],
     )?;
     let id: i64 = c.query_row("SELECT id FROM models WHERE key=?1", [r.key], |x| x.get(0))?;
@@ -312,7 +322,7 @@ pub fn remove_user_tag(c: &Connection, id: i64, tag: &str) -> Result<()> {
     refresh_fts(c, id)
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Hit {
     pub id: i64,
     pub path: String,
@@ -321,6 +331,8 @@ pub struct Hit {
     pub kind: Kind,
     /// sprites: number of frames; 0 for models
     pub frames: i64,
+    /// number of files: more than 1 for numbered frames, but 1 for a sheet or GIF
+    pub files: i64,
 }
 
 pub struct Detail {
@@ -340,6 +352,13 @@ pub struct Detail {
     pub px_w: Option<i64>,
     pub px_h: Option<i64>,
     pub frames: Option<i64>,
+    /// sprites: frames, timing and clips, with the user's correction
+    pub anim: Option<anim::Anim>,
+    /// what was detected, if a correction changes it
+    pub anim_found: Option<anim::Anim>,
+    pub fix: Option<anim::Stored>,
+    /// the image has another size than when its columns and rows were corrected
+    pub check_frames: bool,
     pub thumb: Option<String>,
     pub error: Option<String>,
     pub source: Option<String>,
@@ -351,11 +370,12 @@ pub fn detail(c: &Connection, id: i64) -> Result<Option<Detail>> {
     let d = c
         .query_row(
             "SELECT path,name,bytes,verts,tris,bones,width,height,depth,thumb,error,source,clip_names,format,files,
-               key,kind,px_w,px_h,frames FROM models WHERE id=?1",
+               key,kind,px_w,px_h,frames,anim,anim_found FROM models WHERE id=?1",
             [id],
             |r| {
                 // NULL for sprites
                 let int = |i| r.get::<_, Option<i64>>(i).map(Option::unwrap_or_default);
+                let anim = |i| r.get::<_, Option<String>>(i).map(|s| s.and_then(|s| anim::Anim::from_text(&s)));
                 let real = |i| r.get::<_, Option<f64>>(i).map(Option::unwrap_or_default);
                 Ok(Detail {
                     path: r.get(0)?,
@@ -370,6 +390,10 @@ pub fn detail(c: &Connection, id: i64) -> Result<Option<Detail>> {
                     px_w: r.get(17)?,
                     px_h: r.get(18)?,
                     frames: r.get(19)?,
+                    anim: anim(20)?,
+                    anim_found: anim(21)?,
+                    fix: None,
+                    check_frames: false,
                     thumb: r.get(9)?,
                     error: r.get(10)?,
                     source: r.get(11)?,
@@ -387,12 +411,33 @@ pub fn detail(c: &Connection, id: i64) -> Result<Option<Detail>> {
         )
         .optional()?;
     let Some(mut d) = d else { return Ok(None) };
+    if d.kind == Kind::Sprite {
+        d.fix = sprites::fix(c, &d.key)?;
+        let px = (d.px_w.unwrap_or(0) as u32, d.px_h.unwrap_or(0) as u32);
+        d.check_frames = d.error.is_none() && d.fix.as_ref().is_some_and(|f| f.outdated(px));
+    }
     let mut st = c.prepare(
         "SELECT tag, source FROM tags WHERE model_id=?1
          ORDER BY CASE source WHEN 'user' THEN 0 WHEN 'item' THEN 1 WHEN 'ai' THEN 2 WHEN 'auto' THEN 3 ELSE 4 END, tag",
     )?;
     d.tags = st.query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
     Ok(Some(d))
+}
+
+/// Files, frames and timing of these sprites, for playing them in the grid.
+pub fn play_rows(c: &Connection, ids: &[i64]) -> Result<Vec<crate::playall::Row>> {
+    let marks = vec!["?"; ids.len()].join(",");
+    let mut st = c.prepare(&format!("SELECT id, key || '|' || coalesce(sig, ''), files, anim FROM models WHERE kind='sprite' AND id IN ({marks})"))?;
+    let rows = st.query_map(params_from_iter(ids), |r| {
+        let files: Option<String> = r.get(2)?;
+        Ok(crate::playall::Row {
+            id: r.get(0)?,
+            stamp: r.get(1)?,
+            files: files.unwrap_or_default().lines().filter_map(|l| Some(l.split_once('\t')?.0.into())).collect(),
+            anim: r.get::<_, Option<String>>(3)?.and_then(|s| anim::Anim::from_text(&s)),
+        })
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
 }
 
 /// Most used tags among a result set (for the filter chips).
@@ -474,7 +519,8 @@ pub fn search(c: &Connection, q: &str, limit: usize) -> Result<Vec<Hit>> {
         args.push(fts_pos.join(" AND ").into());
     }
     let sql = format!(
-        "SELECT m.id, m.path, m.name, m.thumb, m.kind, coalesce(m.frames, 0) FROM models m {} ORDER BY m.path COLLATE NOCASE LIMIT {limit}",
+        "SELECT m.id, m.path, m.name, m.thumb, m.kind, coalesce(m.frames, 0),
+           length(m.files) - length(replace(m.files, char(10), '')) + 1 FROM models m {} ORDER BY m.path COLLATE NOCASE LIMIT {limit}",
         if wh.is_empty() { String::new() } else { format!("WHERE {}", wh.join(" AND ")) }
     );
     let mut st = c.prepare(&sql)?;
@@ -486,6 +532,7 @@ pub fn search(c: &Connection, q: &str, limit: usize) -> Result<Vec<Hit>> {
             thumb: r.get(3)?,
             kind: Kind::from_db(&r.get::<_, String>(4)?),
             frames: r.get(5)?,
+            files: r.get::<_, Option<i64>>(6)?.unwrap_or(1),
         })
     })?;
     Ok(rows.collect::<Result<_, _>>()?)

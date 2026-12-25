@@ -1,9 +1,13 @@
 mod ai;
+mod anim;
 mod db;
+mod facts;
 mod gui;
 mod index;
 mod items;
 mod model;
+mod playall;
+mod player;
 mod render;
 mod sprites;
 mod sprites_ui;
@@ -19,7 +23,7 @@ use std::sync::atomic::AtomicBool;
 
 const USAGE: &str = "modelshelf - thumbnails, tags and search for folders of 3D models and 2D sprites
   (.glb .gltf .vrm .fbx .obj .stl .ply; same-named files in different formats are one model;
-   sprites: .png, numbered frames like walk_01.png walk_02.png walk_03.png are one sprite)
+   sprites: .png .gif .apng, numbered frames like walk_01.png walk_02.png walk_03.png are one sprite)
 
   modelshelf                         open the window (add folders there, or drop them on it)
   modelshelf add DIR [--unreal] [--sprites|--both]
@@ -37,6 +41,10 @@ const USAGE: &str = "modelshelf - thumbnails, tags and search for folders of 3D 
   modelshelf setup-ai                install the AI tagger (Python venv + PyTorch, about 5 GB)
   modelshelf classify                re-run the AI tagger, e.g. after editing the word list
   modelshelf search QUERY...         print matching file paths
+  modelshelf frames FILE [--grid CxR] [--count N] [--fps N] [--reset]
+                                   show an indexed sprite's frames, clips and timing, or correct them:
+                                   columns x rows of a sheet (1x1: not an animation), number of frames,
+                                   frames a second; --reset goes back to what was detected
   modelshelf textures MODEL          list a model's original texture files (see README)
 
   --library DIR                    where the index lives (default: MODELSHELF_HOME, else %LOCALAPPDATA%\\modelshelf)
@@ -90,6 +98,75 @@ fn find_root(c: &rusqlite::Connection, dir: &str) -> Result<db::Root> {
     }
 }
 
+/// Prints a sprite's frames, after correcting them if asked to.
+fn frames(lib: &Library, file: &str, new: anim::Fix, reset: bool) -> Result<()> {
+    if file.is_empty() {
+        bail!("which file? modelshelf frames <file>");
+    }
+    let path = PathBuf::from(file);
+    let path = dunce::canonicalize(&path).or_else(|_| std::path::absolute(&path))?;
+    let c = lib.open()?;
+    let get = || match sprites::find(&c, &path)?.map(|id| db::detail(&c, id)).transpose()?.flatten() {
+        Some(d) => Ok(d),
+        None => bail!("{} is not a sprite in the index", path.display()),
+    };
+    let mut d = get()?;
+    if reset {
+        sprites::clear_fix(lib, &d.key)?;
+        d = get()?;
+    }
+    if !new.is_empty() {
+        // what isn't given stays as it was corrected before; a new grid has a new number of frames
+        let mut f = d.fix.as_ref().map(|s| s.fix.clone()).unwrap_or_default();
+        if new.cols.is_some() {
+            (f.cols, f.rows, f.count) = (new.cols, new.rows, None);
+        } else if let (Some(_), None, Some((cols, rows, _))) = (new.count, f.grid(), d.anim.as_ref().and_then(|a| a.columns_rows())) {
+            (f.cols, f.rows) = (Some(cols), Some(rows));
+        }
+        f.count = new.count.or(f.count);
+        f.fps = new.fps.or(f.fps);
+        sprites::set_fix(lib, &d.key, &f)?;
+        d = get()?;
+    }
+
+    println!("{}  {}", d.name, d.path);
+    if let Some(e) = &d.error {
+        println!("can't be read: {e}");
+    }
+    if let Some(a) = &d.anim {
+        println!("source      {}", a.source.as_str());
+        println!("image       {} x {} px, {} file(s)", d.px_w.unwrap_or(0), d.px_h.unwrap_or(0), d.files.len());
+        println!("frame       {} x {} px", a.size.0, a.size.1);
+        let grid = if let anim::Frames::Grid { cols, rows, .. } = a.frames { format!(" ({cols} x {rows} cells)") } else { String::new() };
+        println!("frames      {}{grid}", a.len());
+        for c in &a.clips {
+            let name = if c.name.is_empty() { "all" } else { &c.name };
+            let list = c.frames.iter().map(u32::to_string).collect::<Vec<_>>().join(" ");
+            let time = match c.even_ms() {
+                Some(ms) => format!("{ms} ms each ({} fps)", (100_000.0 / ms).round() / 100.0),
+                None => format!("{} ms", c.ms.iter().map(f32::to_string).collect::<Vec<_>>().join(" ")),
+            };
+            println!("clip        {name}: frames {list}; {time}; {}", if c.loops { "loops" } else { "plays once" });
+        }
+        if let (Some((cols, rows)), 1) = (a.guess, a.len()) {
+            println!("guess       {cols} x {rows} cells, if it is a sheet (confirm with --grid {cols}x{rows})");
+        }
+    }
+    if let Some(s) = &d.fix {
+        let part = |name: &str, v: Option<String>| v.map(|v| format!(" {name} {v}")).unwrap_or_default();
+        let f = &s.fix;
+        let grid = part("grid", f.grid().map(|(c, r)| format!("{c}x{r}")));
+        println!("corrected  {grid}{}{}", part("count", f.count.map(|n| n.to_string())), part("fps", f.fps.map(|n| n.to_string())));
+        if let Some(a) = &d.anim_found {
+            println!("detected    {} frame(s), source {}", a.len(), a.source.as_str());
+        }
+        if d.check_frames {
+            println!("check it: the image had {} x {} px when it was corrected", s.px.0, s.px.1);
+        }
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let cmd = if args.first().is_some_and(|a| !a.starts_with('-')) { args.remove(0) } else { "gui".into() };
@@ -97,6 +174,8 @@ fn main() -> Result<()> {
     let mut opts = Opts::default();
     let mut unreal = false;
     let mut kinds = db::Kinds::Models;
+    let mut fix = anim::Fix::default();
+    let mut reset = false;
     let mut rest = Vec::new();
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
@@ -111,6 +190,22 @@ fn main() -> Result<()> {
             "--limit" => opts.limit = it.next().and_then(|s| s.parse().ok()),
             "--filter" => opts.filter = it.next().map(|s| s.to_lowercase()),
             "--threads" => opts.threads = it.next().and_then(|s| s.parse().ok()).unwrap_or(6),
+            "--grid" => {
+                let v = it.next().unwrap_or_default().to_lowercase();
+                let Some((c, r)) = v.split_once('x').and_then(|(c, r)| Some((c.trim().parse().ok()?, r.trim().parse().ok()?))) else {
+                    bail!("--grid needs columns x rows, like 8x3")
+                };
+                (fix.cols, fix.rows) = (Some(c), Some(r));
+            }
+            "--count" => match it.next().and_then(|s| s.parse().ok()) {
+                Some(n) => fix.count = Some(n),
+                None => bail!("--count needs a number of frames"),
+            },
+            "--fps" => match it.next().and_then(|s| s.parse().ok()) {
+                Some(n) => fix.fps = Some(n),
+                None => bail!("--fps needs a number"),
+            },
+            "--reset" => reset = true,
             "-h" | "--help" => {
                 println!("{USAGE}");
                 return Ok(());
@@ -188,6 +283,7 @@ fn main() -> Result<()> {
             eprintln!("{} matches", hits.len());
             Ok(())
         }
+        "frames" => frames(&lib, &rest.join(" "), fix, reset),
         "textures" => {
             let model = std::path::absolute(rest.join(" "))?;
             for t in textures::Manifests::default().textures(&model) {

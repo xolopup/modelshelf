@@ -1,7 +1,7 @@
 //! egui browser in the Avipack TUI look: search box, tag chips, thumbnail grid, details panel.
 use crate::index::{Event, Library};
 use crate::theme::{self, Palette};
-use crate::{ai, db, index, sprites, sprites_ui, textures, widgets};
+use crate::{ai, db, index, playall, player, sprites, sprites_ui, textures, widgets};
 use std::sync::atomic::{AtomicBool, Ordering};
 use anyhow::Result;
 use eframe::egui;
@@ -29,6 +29,7 @@ pub fn run(lib: Library) -> Result<()> {
             theme::apply(&cc.egui_ctx);
             let mut app = App::new(lib, conn);
             app.refresh();
+            app.reload_roots();
             if !app.roots.is_empty() {
                 app.start_job(JobKind::Index); // pick up new and changed files
             }
@@ -88,6 +89,11 @@ struct App {
     /// the group the selected sprite was split from
     split_group: Option<String>,
     image_hint: sprites_ui::ImageHint,
+    player: player::Player,
+    play_all: playall::PlayAll,
+    has_sprites: bool,
+    fix_form: sprites_ui::Form,
+    saver: sprites_ui::Saver,
 }
 
 /// Textures listed per group before "Show all".
@@ -125,6 +131,7 @@ impl App {
         let total: i64 = conn.query_row("SELECT count(*) FROM models", [], |r| r.get(0)).unwrap_or(0);
         let roots = db::roots(&conn).unwrap_or_default();
         let unit = sprites_ui::unit(&roots);
+        let play_all = playall::PlayAll::new(&lib);
         Self {
             lib,
             thumbs,
@@ -166,6 +173,11 @@ impl App {
             all_frames: false,
             split_group: None,
             image_hint: Default::default(),
+            player: player::Player::new(),
+            play_all,
+            has_sprites: false,
+            fix_form: Default::default(),
+            saver: Default::default(),
         }
     }
 
@@ -203,6 +215,7 @@ impl App {
         self.all_clips = false;
         self.all_textures = false;
         self.all_frames = false;
+        self.fix_form = Default::default();
     }
 
     /// Read the selected entry again after the index changed. It may be gone, and its id given to another entry.
@@ -217,9 +230,36 @@ impl App {
         }
     }
 
+    /// Take in stored corrections: the sprite may no longer be the selected one.
+    fn pump_saver(&mut self) {
+        for s in self.saver.done() {
+            let selected = self.detail.as_ref().is_some_and(|d| d.key == s.key);
+            match s.result {
+                Ok(()) => {
+                    self.status = format!("√ frames of {} saved", s.name);
+                    self.cache.expire(Some(&index::thumb_name(&s.key)));
+                    self.tags_dirty = true;
+                    self.last_query.push('\u{0}');
+                    self.player.changed();
+                    self.play_all.changed();
+                    if selected {
+                        self.fix_form = Default::default();
+                        self.reload_selection();
+                    }
+                }
+                Err(e) => {
+                    self.status = format!("error: frames of {} not saved: {e}", s.name);
+                    if selected {
+                        self.fix_form.error = Some(e);
+                    }
+                }
+            }
+        }
+    }
+
     /// Every file of a grid entry: all frames of an animation, else the one shown.
     fn files_of(&self, h: &db::Hit) -> Vec<String> {
-        if h.frames > 1 {
+        if h.files > 1 {
             if let Ok(Some(d)) = db::detail(&self.conn, h.id) {
                 if d.path == h.path {
                     return d.files.into_iter().map(|f| f.0).collect();
@@ -236,6 +276,8 @@ impl App {
 
     fn reload_roots(&mut self) {
         self.roots = db::roots(&self.conn).unwrap_or_default();
+        let any = "SELECT EXISTS(SELECT 1 FROM models WHERE kind='sprite')";
+        self.has_sprites = self.conn.query_row(any, [], |r| r.get(0)).unwrap_or(false);
     }
 
     /// Run indexing / AI work on a thread; events come back through a channel.
@@ -265,7 +307,7 @@ impl App {
             JobKind::SetupAi => "AI setup",
             JobKind::Classify => "AI tags",
         };
-        self.job = Some(Job { rx, cancel, label: label.into(), done: 0, total: 0, line: String::new() });
+        self.job = Some(Job { rx, cancel, label: label.into(), done: 0, total: 0, line: String::new(), changed: false });
     }
 
     /// Take in the job's events: progress, refreshes, the final result.
@@ -285,11 +327,14 @@ impl App {
                 JobMsg::Finished(r) => finished = Some(r),
             }
         }
+        job.changed |= changed;
+        let any_changed = job.changed;
         if changed {
             self.tags_dirty = true;
             self.last_query.push('\u{0}');
             self.reload_roots();
             self.reload_selection();
+            self.play_all.changed();
         }
         if let Some(r) = finished {
             let done = r.as_ref().is_ok_and(|s| s.starts_with('√'));
@@ -304,6 +349,10 @@ impl App {
             self.reload_selection();
             // a thumbnail may have been missing only while the job replaced it
             self.cache.failed.clear();
+            if any_changed {
+                self.cache.expire(None);
+                self.player.changed();
+            }
             if std::mem::take(&mut self.rescan) {
                 self.start_job(JobKind::Index);
             } else if done {
@@ -358,7 +407,7 @@ impl App {
     fn folders_panel(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let busy = self.job.is_some();
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            widgets::section(ui, "Folders", Some("Folders with 3D models (.glb, .gltf, .vrm, .fbx, .obj, .stl, .ply) or 2D sprites (.png). A new folder is searched for models; select it to choose sprites or both. Folders are checked for new and changed files when modelshelf starts and when you add one. You can also drop a folder on the window."), |ui| {
+            widgets::section(ui, "Folders", Some("Folders with 3D models (.glb, .gltf, .vrm, .fbx, .obj, .stl, .ply) or 2D sprites (.png, .gif, .apng). A new folder is searched for models; select it to choose sprites or both. Folders are checked for new and changed files when modelshelf starts and when you add one. You can also drop a folder on the window."), |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 let w = ui.available_width();
                 let roots = self.roots.clone();
@@ -777,6 +826,8 @@ struct Job {
     done: usize,
     total: usize,
     line: String,
+    /// entries were added, changed or removed
+    changed: bool,
 }
 
 /// Files to drag out of the window, and the picture shown while dragging.
@@ -924,7 +975,7 @@ impl eframe::App for App {
                     self.show_folders = !self.show_folders;
                 }
                 ui.add_space(8.0);
-                let w = (ui.available_width() - 290.0).max(200.0);
+                let w = (ui.available_width() - if self.has_sprites { 380.0 } else { 290.0 }).max(200.0);
                 let r = widgets::field(ui, &mut self.query, "search  chair wood  ai:furniture -cutout  tris<5000", w);
                 if self.frame_no == 2 {
                     r.request_focus();
@@ -972,6 +1023,14 @@ impl eframe::App for App {
                 widgets::tip(ui, HELP);
                 ui.label(egui::RichText::new(format!("{} {}", self.hits.len(), sprites_ui::unit(&self.roots))).color(p.muted));
                 widgets::slider(ui, &mut self.tile, 96.0..=320.0, "size", 120.0).on_hover_text("Thumbnail size");
+                if self.has_sprites {
+                    let tip = "Play every animated sprite in view, not only the one under the pointer. It uses more memory and processor time: turn it off if the window gets slow.";
+                    if widgets::chip(ui, self.play_all.on(), false, "play all", "").on_hover_text(tip).clicked() {
+                        if let Err(e) = self.play_all.set(!self.play_all.on()) {
+                            self.status = format!("error: {e}");
+                        }
+                    }
+                }
             });
             ui.add_space(2.0);
             ui.horizontal_wrapped(|ui| {
@@ -1058,8 +1117,11 @@ impl eframe::App for App {
             let id = self.selected.unwrap_or_default();
             let sprite = d.kind == db::Kind::Sprite;
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                if let (true, Some(t)) = (sprite, &d.thumb) {
-                    sprites_ui::preview(ui, &mut self.cache, &self.thumbs, t, self.frame_no);
+                if sprite && d.thumb.is_some() {
+                    sprites_ui::preview(ui, &mut self.cache, &self.thumbs, &d, &mut self.player, &mut self.fix_form, self.frame_no);
+                    if !self.fix_form.shows_sheet(&d) {
+                        sprites_ui::controls(ui, &mut self.player);
+                    }
                 } else if let Some(t) = &d.thumb {
                     let w = ui.available_width();
                     let (rect, _) = ui.allocate_exact_size(egui::vec2(w, w), egui::Sense::hover());
@@ -1076,6 +1138,7 @@ impl eframe::App for App {
                 }
                 if sprite {
                     sprites_ui::incomplete_note(ui, &d);
+                    self.fix_form.notes(ui, &d);
                 }
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
@@ -1101,11 +1164,15 @@ impl eframe::App for App {
                             Some(Err(e)) => self.status = format!("error: {e}"),
                             None => {}
                         }
+                        self.fix_form.button(ui, &d, self.saver.saving(&d.key));
                     }
                 });
                 ui.add_space(theme::SECTION);
                 if sprite {
-                    sprites_ui::facts(ui, &d);
+                    if let Some(fix) = self.fix_form.show(ui, &d, self.saver.saving(&d.key)) {
+                        self.saver.start(&ctx, &self.lib, &d, fix);
+                    }
+                    sprites_ui::facts(ui, &d, self.player.selected().and_then(|m| m.clip()));
                     match sprites_ui::frames(ui, &mut self.cache, &self.thumbs, &d, &mut self.all_frames, self.frame_no) {
                         Some(sprites_ui::FrameEvent::Act(path, a)) => pending = Some((vec![path], a)),
                         Some(sprites_ui::FrameEvent::Drag(path, img)) => drag_out = Some((vec![path], img)),
@@ -1229,6 +1296,7 @@ impl eframe::App for App {
             }
         });
         self.refresh();
+        self.player.select(&ctx, self.detail.as_ref());
 
         egui::CentralPanel::default().frame(pad(12, 12)).show(ui, |ui| {
             let gap = 8.0;
@@ -1259,6 +1327,7 @@ impl eframe::App for App {
             } else if self.hits.is_empty() && self.job.is_none() {
                 ui.label(egui::RichText::new("Nothing matches. Remove a filter or check the spelling.").color(p.muted));
             }
+            self.play_all.begin(&ctx, tile * ctx.pixels_per_point());
             let out = area.show_rows(ui, row_h, rows, |ui, range| {
                 for r in range {
                     ui.horizontal(|ui| {
@@ -1271,7 +1340,13 @@ impl eframe::App for App {
                             let sel = self.selected == Some(h.id);
                             let hov = resp.hovered();
                             if let (db::Kind::Sprite, Some(t)) = (h.kind, &h.thumb) {
-                                if let Some(st) = sprites_ui::thumb(ui, &mut self.cache, &self.thumbs, t, tile, self.frame_no) {
+                                let room = tile * ctx.pixels_per_point();
+                                let playing = self.play_all.tile(&h, ui.is_rect_visible(rect));
+                                let alone = hov && !(playing.is_some() && self.play_all.running());
+                                let moving = if alone { self.player.hover(&ctx, &self.conn, &h, room, self.frame_no) } else { None };
+                                if let (Some((st, part)), None) = (playing, moving) {
+                                    sprites_ui::paint_part(ui, img_rect.shrink(1.0), st, part);
+                                } else if let Some(st) = moving.or_else(|| sprites_ui::thumb(ui, &mut self.cache, &self.thumbs, t, tile, self.frame_no)) {
                                     sprites_ui::paint(ui, img_rect.shrink(1.0), st);
                                 }
                             } else if let Some(t) = &h.thumb {
@@ -1315,7 +1390,7 @@ impl eframe::App for App {
                                 drag_out = Some((self.files_of(&h).into_iter().map(PathBuf::from).collect(), small));
                             }
                             resp.context_menu(|ui| {
-                                if let Some(a) = file_menu(ui, self.f3d_for(h.kind), h.frames.max(1) as usize) {
+                                if let Some(a) = file_menu(ui, self.f3d_for(h.kind), h.files.max(1) as usize) {
                                     pending = Some((self.files_of(&h), a));
                                 }
                             });
@@ -1324,6 +1399,8 @@ impl eframe::App for App {
                     ui.add_space(gap);
                 }
             });
+            self.player.end(self.frame_no);
+            self.play_all.end(&ctx, &self.conn, self.frame_no);
             self.scroll_y = out.state.clamped_offset().y;
             self.view_h = out.inner_rect.height();
             self.content_h = out.content_size.y;
@@ -1396,6 +1473,7 @@ impl eframe::App for App {
             }
         }
         self.pump_job(&ctx);
+        self.pump_saver();
         if let Some(s) = self.image_hint.poll(&self.roots) {
             self.status = s;
         }
@@ -1418,7 +1496,7 @@ pub enum Load {
 }
 
 impl Load {
-    fn options(self) -> egui::TextureOptions {
+    pub fn options(self) -> egui::TextureOptions {
         match self {
             Load::Sprite(_) => egui::TextureOptions { magnification: egui::TextureFilter::Nearest, ..egui::TextureOptions::LINEAR },
             _ => egui::TextureOptions::LINEAR,
@@ -1429,7 +1507,10 @@ impl Load {
 /// Decodes thumbnails, sprites and texture previews on worker threads and keeps a bounded set of GPU textures.
 pub struct ThumbCache {
     tex: HashMap<String, (egui::TextureHandle, u64)>,
-    pending: HashSet<String>,
+    /// in `tex`, but the file has changed: shown until it is loaded again
+    old: HashSet<String>,
+    /// being loaded. True: the file has changed since
+    pending: HashMap<String, bool>,
     failed: HashSet<String>,
     req: mpsc::Sender<(String, PathBuf, Load)>,
     done: mpsc::Receiver<(String, Load, Option<egui::ColorImage>)>,
@@ -1460,31 +1541,45 @@ impl ThumbCache {
                 }
             });
         }
-        Self { tex: HashMap::new(), pending: HashSet::new(), failed: HashSet::new(), req, done }
+        Self { tex: HashMap::new(), old: HashSet::new(), pending: HashMap::new(), failed: HashSet::new(), req, done }
     }
 
     pub fn get(&mut self, key: String, path: PathBuf, load: Load, frame: u64) -> Option<egui::load::SizedTexture> {
-        if let Some((h, f)) = self.tex.get_mut(&key) {
+        let known = self.tex.get_mut(&key).map(|(h, f)| {
             *f = frame;
-            return Some(egui::load::SizedTexture::from_handle(h));
-        }
-        if !self.pending.contains(&key) && !self.failed.contains(&key) {
-            self.pending.insert(key.clone());
+            egui::load::SizedTexture::from_handle(h)
+        });
+        if (known.is_none() || self.old.contains(&key)) && !self.pending.contains_key(&key) && !self.failed.contains(&key) {
+            self.old.remove(&key);
+            self.pending.insert(key.clone(), false);
             let _ = self.req.send((key, path, load));
         }
-        None
+        known
+    }
+
+    /// The files of pictures whose key starts with `prefix` have changed (None: any file): load them again when they
+    /// are shown.
+    fn expire(&mut self, prefix: Option<&str>) {
+        let hit = |k: &String| prefix.is_none_or(|p| k.starts_with(p));
+        self.old.extend(self.tex.keys().filter(|k| hit(k)).cloned());
+        self.pending.iter_mut().filter(|(k, _)| hit(k)).for_each(|(_, again)| *again = true);
+        self.failed.retain(|k| !hit(k));
     }
 
     /// Upload finished decodes, drop textures unused for a while, keep repainting while loading.
     fn pump(&mut self, ctx: &egui::Context, frame: u64) {
         for _ in 0..64 {
             let Ok((key, load, img)) = self.done.try_recv() else { break };
-            self.pending.remove(&key);
+            let again = self.pending.remove(&key).unwrap_or_default();
             match img {
                 Some(img) => {
+                    if again {
+                        self.old.insert(key.clone());
+                    }
                     let h = ctx.load_texture(&key, img, load.options());
                     self.tex.insert(key, (h, frame));
                 }
+                None if again => {}
                 None => {
                     self.failed.insert(key);
                 }
@@ -1492,6 +1587,7 @@ impl ThumbCache {
         }
         if self.tex.len() > 700 {
             self.tex.retain(|_, (_, f)| frame - *f < 120);
+            self.old.retain(|k| self.tex.contains_key(k));
         }
         if !self.pending.is_empty() {
             ctx.request_repaint();

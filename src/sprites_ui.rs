@@ -1,16 +1,21 @@
 //! The window's sprite parts: sharp pictures on whole pixels, the folder's models / sprites / both chips,
-//! the frames list and group buttons of the details panel, and the hint for folders that only hold images.
+//! the details panel's play controls, correction form, frames list and group buttons, and the hint for folders that
+//! only hold images. What plays is in player.rs.
+use crate::anim::{self, Anim, Fix, Source};
 use crate::gui::{self, Action, Load, ThumbCache};
+use crate::index::Library;
+use crate::player::{Player, Sheet, SheetTask};
 use crate::{db, sprites, theme, widgets};
-use anyhow::Result;
+use anyhow::{Result, bail};
 use eframe::egui::{self, load::SizedTexture, Color32, Pos2, Rect, Ui, Vec2};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
+use std::time::Duration;
 
 /// Frames listed before "Show all".
 const FRAMES_SHOWN: usize = 8;
 /// Pictures decoded for small places (grid tiles, frame rows) are at most this big.
-const SMALL: u32 = 256;
+pub const SMALL: u32 = 256;
 /// Side of a checkerboard square.
 const CHECK: f32 = 8.0;
 
@@ -32,7 +37,11 @@ fn place(size: Vec2, area: Rect, pixels_per_point: f32) -> Rect {
 
 /// Draws a sprite as large as fits in `area`, with its transparency.
 pub fn paint(ui: &Ui, area: Rect, t: SizedTexture) {
-    let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+    paint_part(ui, area, t, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)));
+}
+
+/// The same with a part of a texture; the size is that of the part.
+pub fn paint_part(ui: &Ui, area: Rect, t: SizedTexture, uv: Rect) {
     ui.painter().image(t.id, place(t.size, area, ui.ctx().pixels_per_point()), uv, Color32::WHITE);
 }
 
@@ -58,14 +67,21 @@ pub fn badge(ui: &Ui, tile: Rect, frames: i64) {
     ui.painter().galley(r.min + egui::vec2(4.0, 1.0), g, p.text);
 }
 
-/// The large picture of the details panel, on a checkerboard that shows what is transparent.
-pub fn preview(ui: &mut Ui, cache: &mut ThumbCache, thumbs: &Path, name: &str, frame_no: u64) {
+/// The large picture of the details panel, on a checkerboard that shows what is transparent: the whole sheet while its
+/// columns and rows are corrected, else the animation, else the thumbnail.
+pub fn preview(ui: &mut Ui, cache: &mut ThumbCache, thumbs: &Path, d: &db::Detail, player: &mut Player, form: &mut Form, frame_no: u64) {
     let p = widgets::pal(ui);
     let w = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(egui::vec2(w, w), egui::Sense::hover());
     checkerboard(ui, rect);
-    if let Some(t) = thumb(ui, cache, thumbs, name, w, frame_no) {
-        paint(ui, rect.shrink(1.0), t);
+    let area = rect.shrink(1.0);
+    // out of sight it stands still, and so does the window
+    if ui.is_rect_visible(rect) && !form.paint_sheet(ui, area, d, player) {
+        if let Some(t) = player.show(ui.ctx()) {
+            paint(ui, area, t);
+        } else if let Some(t) = d.thumb.as_ref().and_then(|t| thumb(ui, cache, thumbs, t, w, frame_no)) {
+            paint(ui, area, t);
+        }
     }
     ui.painter().rect_stroke(rect, 0.0, egui::Stroke::new(1.0, p.line), egui::StrokeKind::Inside);
 }
@@ -91,8 +107,8 @@ pub fn kind_chips(ui: &mut Ui, now: db::Kinds) -> Option<db::Kinds> {
     let mut new = None;
     for (k, tip) in [
         (db::Kinds::Models, "Only 3D models. This is how folders start, so that texture files don't flood the shelf."),
-        (db::Kinds::Sprites, "Only 2D sprites: every PNG is its own entry, numbered frames are one animation."),
-        (db::Kinds::Both, "3D models, and every PNG as a sprite, textures included."),
+        (db::Kinds::Sprites, "Only 2D sprites: every PNG, GIF and APNG is its own entry, numbered frames are one animation."),
+        (db::Kinds::Both, "3D models, and every PNG, GIF and APNG as a sprite, textures included."),
     ] {
         if widgets::chip(ui, k == now, false, k.as_str(), "").on_hover_text(tip).clicked() && k != now {
             new = Some(k);
@@ -156,13 +172,13 @@ impl ImageHint {
         let id = self.rx.as_ref()?.try_recv().ok()?;
         self.found.push(id);
         let r = roots.iter().find(|r| r.id == id && Self::wanted(r))?;
-        Some(format!("No models in {}, but PNG images: select it under Folders and choose sprites to see them", r.path))
+        Some(format!("No models in {}, but images: select it under Folders and choose sprites to see them", r.path))
     }
 
     /// The same under the selected folder's chips.
     pub fn show(&self, ui: &mut Ui, r: &db::Root) {
         if Self::wanted(r) && self.found.contains(&r.id) {
-            let text = "No models here, but PNG images. Choose sprites to see them.";
+            let text = "No models here, but images. Choose sprites to see them.";
             ui.add(egui::Label::new(egui::RichText::new(text).color(widgets::pal(ui).warning)).wrap());
         }
     }
@@ -198,27 +214,485 @@ pub fn incomplete_note(ui: &mut Ui, d: &db::Detail) {
     }
 }
 
-/// Pixel size, frames and file size.
-pub fn facts(ui: &mut Ui, d: &db::Detail) {
+const SPEEDS: [(f32, &str); 5] = [(0.25, "0.25x"), (0.5, "0.5x"), (1.0, "1x"), (2.0, "2x"), (4.0, "4x")];
+
+/// Play, step, frame, speed and clip of the selected animation.
+pub fn controls(ui: &mut Ui, player: &mut Player) {
+    let p = widgets::pal(ui);
+    let Some(m) = player.selected() else { return };
+    if let Some(e) = m.error() {
+        ui.add(egui::Label::new(egui::RichText::new(format!("Can't play it: {e}")).color(p.error)).wrap());
+        return;
+    }
+    // Up and down scroll the grid, and every key belongs to a text box while one is in use
+    let typing = ui.ctx().memory(|m| m.focused().is_some());
+    let key = |k| !typing && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, k));
+    let (mut toggle, mut back, mut on) = (key(egui::Key::Space), key(egui::Key::ArrowLeft), key(egui::Key::ArrowRight));
+    ui.add_enabled_ui(m.ready() && m.play.len() > 1, |ui| {
+        ui.horizontal(|ui| {
+            // both words get the same room, so that the other buttons stay where they are
+            toggle |= widgets::button(ui, if m.play.playing() { "Pause" } else { "Play " }).on_hover_text("Space").clicked();
+            back |= widgets::button(ui, "<").on_hover_text("Previous frame (left arrow key)").clicked();
+            on |= widgets::button(ui, ">").on_hover_text("Next frame (right arrow key)").clicked();
+            let n = m.play.len();
+            let mut at = m.play.at() as f32 + 1.0;
+            let w = ui.available_width();
+            if widgets::slider_noted(ui, &mut at, 1.0..=n.max(1) as f32, "frame", |v| format!("{v:.0} / {n}"), w).changed() {
+                m.play.go(at.round() as isize - 1);
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for (speed, label) in SPEEDS {
+                if widgets::chip(ui, m.play.speed() == speed, false, label, "").on_hover_text("Only for looking at it: not saved").clicked() {
+                    m.play.set_speed(speed);
+                }
+            }
+        });
+    });
+    if toggle {
+        m.play.toggle();
+    }
+    if back || on {
+        m.play.step(if on { 1 } else { -1 });
+    }
+    let clips = m.clips();
+    if clips.len() > 1 {
+        let mut choice = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for i in std::iter::once(None).chain((0..clips.len()).map(Some)) {
+                let (name, n) = i.map_or(("all".into(), clips.iter().map(|c| c.frames.len()).sum()), |i| (clip_name(&clips[i], i), clips[i].frames.len()));
+                if widgets::chip(ui, m.clip() == i, false, &name, &n.to_string()).clicked() {
+                    choice = Some(i);
+                }
+            }
+        });
+        if let Some(c) = choice {
+            m.choose(c);
+        }
+    }
+    if let Some(note) = &m.note {
+        ui.add(egui::Label::new(egui::RichText::new(format!("Shown here: {note}")).color(p.muted)).wrap());
+    }
+}
+
+fn clip_name(c: &anim::Clip, i: usize) -> String {
+    if c.name.is_empty() { format!("clip {}", i + 1) } else { c.name.clone() }
+}
+
+/// Frames per second, without needless decimals.
+fn fps(ms: f32) -> f64 {
+    (100_000.0 / ms as f64).round() / 100.0
+}
+
+/// `12 fps · 83 ms`, of one clip or of all.
+fn timing(a: &Anim, clip: Option<usize>) -> String {
+    let clips = clip.and_then(|i| a.clips.get(i..=i)).unwrap_or(&a.clips);
+    let ms = clips.iter().flat_map(|c| &c.ms);
+    let (low, high) = ms.fold((f32::MAX, 0.0f32), |(l, h), m| (l.min(*m), h.max(*m)));
+    if low == high {
+        format!("{} fps · {low:.0} ms a frame", fps(low))
+    } else if clips.iter().all(|c| c.even_ms().is_some()) {
+        format!("{} to {} fps, depending on the clip", fps(high), fps(low))
+    } else {
+        format!("{low:.0} to {high:.0} ms, depending on the frame")
+    }
+}
+
+/// Who says how fast it is.
+fn timing_from(d: &db::Detail, a: &Anim) -> &'static str {
+    let found = d.anim_found.as_ref().unwrap_or(a).source;
+    if d.fix.as_ref().is_some_and(|s| s.fix.fps.is_some()) {
+        "your correction"
+    } else if matches!(found, Source::Gif | Source::Apng) {
+        "the file itself"
+    } else if a.even_ms() == Some(anim::DEFAULT_MS) {
+        "the usual speed"
+    } else {
+        "a JSON file of the pack"
+    }
+}
+
+/// Who says what the frames are.
+fn frames_from(a: &Anim) -> &'static str {
+    match a.source {
+        Source::Files => "numbered files",
+        Source::Gif | Source::Apng => "the file itself",
+        Source::Json => "a JSON file of the pack",
+        Source::Name => "the file name",
+        Source::User => "your correction",
+        Source::Guess | Source::Still => "",
+    }
+}
+
+/// Pixel size, frames, timing and file size. `clip`: the one chosen to play.
+pub fn facts(ui: &mut Ui, d: &db::Detail, clip: Option<usize>) {
     let p = widgets::pal(ui);
     let n = d.frames.unwrap_or(1);
     widgets::section(ui, "Sprite", None, |ui| {
         egui::Grid::new("sprite_stats").num_columns(2).spacing(egui::vec2(12.0, 5.0)).show(ui, |ui| {
             let mut row = |k: &str, v: String| {
                 ui.label(egui::RichText::new(k).color(p.muted));
-                ui.label(egui::RichText::new(v).color(p.text));
+                ui.add(egui::Label::new(egui::RichText::new(v).color(p.text)).wrap());
                 ui.end_row();
             };
             if let (Some(w), Some(h)) = (d.px_w, d.px_h) {
                 row("size", format!("{w} × {h} px"));
             }
+            if let (Some(a), true) = (&d.anim, n > 1 && d.files.len() == 1) {
+                row("frame size", format!("{} × {} px", a.size.0, a.size.1));
+            }
             if n > 1 {
                 row("frames", n.to_string());
             }
-            row(if n > 1 { "files" } else { "file" }, format!(".{} · {}", d.format, gui::fmt_size(d.bytes)));
+            if let Some(a) = crate::player::animation(d) {
+                row("found in", frames_from(a).into());
+                row("speed", timing(a, clip));
+                row("speed from", timing_from(d, a).into());
+            } else if d.fix.as_ref().is_some_and(|s| s.fix.grid() == Some((1, 1))) {
+                row("frames", "not an animation, says your correction".into());
+            }
+            row(if d.files.len() > 1 { "files" } else { "file" }, format!(".{} · {}", d.format, gui::fmt_size(d.bytes)));
         });
     });
 }
+
+// ---------------------------------------------------------------- correction form
+
+/// The form's text boxes.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Input {
+    cols: String,
+    rows: String,
+    count: String,
+    fps: String,
+}
+
+fn number<T: std::str::FromStr>(text: &str, what: &str) -> Result<Option<T>> {
+    let t = text.trim().replace(',', ".");
+    match t.parse() {
+        _ if t.is_empty() => Ok(None),
+        Ok(n) => Ok(Some(n)),
+        Err(_) => bail!("{what}"),
+    }
+}
+
+impl Input {
+    /// The stored correction, else what was detected or guessed.
+    fn start(found: &Anim, fix: Option<&Fix>) -> Input {
+        let text = |n: Option<u32>| n.map(|n| n.to_string()).unwrap_or_default();
+        let grid = match fix.and_then(|f| Some((f.grid()?, f.count))) {
+            Some(((c, r), n)) => Some((c, r, n)),
+            None => found.columns_rows().filter(|_| found.one_image()).map(|(c, r, n)| (c, r, Some(n).filter(|n| *n != c * r))),
+        };
+        let speed = fix.and_then(|f| f.fps).map(|f| f.to_string());
+        Input {
+            cols: text(grid.map(|g| g.0)),
+            rows: text(grid.map(|g| g.1)),
+            count: text(grid.and_then(|g| g.2)),
+            fps: speed.or(found.even_ms().map(|ms| fps(ms).to_string())).unwrap_or_default(),
+        }
+    }
+
+    /// Exactly what the boxes say.
+    fn read(&self) -> Result<Fix> {
+        Ok(Fix {
+            cols: number(&self.cols, "columns must be a whole number")?,
+            rows: number(&self.rows, "rows must be a whole number")?,
+            count: number(&self.count, "frames must be a whole number")?,
+            fps: number(&self.fps, "the speed must be a number")?,
+        })
+    }
+
+    /// The correction to store: only what differs from what was detected. A new speed alone must not replace the clips.
+    fn fix(&self, found: &Anim, old: Option<&Fix>, px: (u32, u32)) -> Result<Fix> {
+        let mut f = self.read()?;
+        let detected = match (found.len(), found.columns_rows()) {
+            (1, None) => Some((1, 1, 1)),
+            (1, _) => None, // a guess: saving it is the point
+            (_, g) => g,
+        };
+        if let (Some((c, r)), Some(now)) = (f.grid(), detected) {
+            if (c, r) == (now.0, now.1) && f.count.unwrap_or(now.0 * now.1) == now.2 {
+                (f.cols, f.rows, f.count) = (None, None, None);
+            }
+        }
+        if old.is_none_or(|o| o.fps.is_none()) && self.fps == Input::start(found, old).fps {
+            f.fps = None;
+        }
+        f.check(found, px)?;
+        Ok(f)
+    }
+}
+
+enum Whole {
+    Loading(SheetTask),
+    Ready(Sheet),
+    Failed,
+}
+
+/// Correcting the frames of the selected sprite. Starts anew with every selection.
+#[derive(Default)]
+pub struct Form {
+    open: bool,
+    input: Input,
+    sheet: Option<Whole>,
+    /// number of cells in use, for these columns and rows
+    used: Option<((u32, u32), u32)>,
+    /// why saving failed
+    pub error: Option<String>,
+}
+
+/// The size of a sprite's image, and what was detected in it.
+fn detected(d: &db::Detail) -> Option<(&Anim, (u32, u32))> {
+    let px = (d.px_w? as u32, d.px_h? as u32);
+    Some((d.anim_found.as_ref().or(d.anim.as_ref())?, px)).filter(|_| d.error.is_none())
+}
+
+/// The parts of a sheet that no frame uses, in pixels.
+fn unused((w, h): (u32, u32), (cols, rows): (u32, u32), count: u32) -> Vec<Rect> {
+    let (cw, ch) = (w / cols, h / rows);
+    let (full, rest) = (count / cols, count % cols);
+    let part = |x: u32, y: u32, x2: u32, y2: u32| Rect::from_min_max(Pos2::new(x as f32, y as f32), Pos2::new(x2 as f32, y2 as f32));
+    let end = (full + (rest > 0) as u32) * ch;
+    let parts = [part(cols * cw, 0, w, full * ch), part(rest * cw, full * ch, w, end), part(0, end, w, h)];
+    parts.into_iter().filter(|r| r.width() > 0.0 && r.height() > 0.0).collect()
+}
+
+impl Form {
+    /// The button that opens the form; `saving` while a correction of this sprite is being stored.
+    pub fn button(&mut self, ui: &mut Ui, d: &db::Detail, saving: bool) {
+        let Some((found, _)) = detected(d).filter(|_| !self.open) else { return };
+        if saving {
+            ui.label(egui::RichText::new("Saving…").color(widgets::pal(ui).muted));
+            return;
+        }
+        let label = if d.anim.as_ref().is_some_and(|a| a.len() > 1) { "Correct frames" } else { "Set frames" };
+        let tip = if found.one_image() { "Set the columns, rows, number of frames and speed of a sprite sheet" } else { "Set the speed" };
+        if widgets::button(ui, label).on_hover_text(tip).clicked() {
+            *self = Form { open: true, input: Input::start(found, d.fix.as_ref().map(|s| &s.fix)), ..Default::default() };
+        }
+    }
+
+    /// Under the name: what the user should look at.
+    pub fn notes(&self, ui: &mut Ui, d: &db::Detail) {
+        let p = widgets::pal(ui);
+        let mut note = |text: String, color| ui.add(egui::Label::new(egui::RichText::new(text).color(color)).wrap());
+        if let (true, Some(s)) = (d.check_frames, &d.fix) {
+            note(format!("Check the frames: the image had {} × {} pixels when you corrected them.", s.px.0, s.px.1), p.warning);
+        }
+        if let (Some(Anim { source: Source::Guess, guess: Some((c, r)), .. }), false) = (&d.anim, self.open) {
+            note(format!("Perhaps a sheet of {c} × {r} frames. That is a guess: it plays only after you save it with Set frames."), p.muted);
+        }
+    }
+
+    /// The form. Returns the correction to store; an empty one goes back to what was detected.
+    pub fn show(&mut self, ui: &mut Ui, d: &db::Detail, saving: bool) -> Option<Fix> {
+        let (found, px) = detected(d).filter(|_| self.open)?;
+        let p = widgets::pal(ui);
+        let old = d.fix.as_ref().map(|s| &s.fix);
+        let sheet = found.one_image();
+        let tip = if sheet {
+            "How the image is cut into frames, left to right, then top to bottom. Leave frames empty to use every cell except empty ones at the end of the last row."
+        } else {
+            "These frames are files of their own, or inside a GIF or APNG: only their speed can be changed."
+        };
+        widgets::section(ui, "Correct frames", Some(tip), |ui| {
+            let mut enter = false;
+            egui::Grid::new("fix_form").num_columns(4).spacing(egui::vec2(12.0, 5.0)).show(ui, |ui| {
+                let mut field = |ui: &mut Ui, label: &str, text: &mut String, hint: &str| {
+                    ui.label(egui::RichText::new(label).color(p.muted));
+                    let r = widgets::field(ui, text, hint, 60.0);
+                    enter |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if r.changed() {
+                        self.error = None;
+                    }
+                };
+                if sheet {
+                    field(ui, "columns", &mut self.input.cols, "1");
+                    field(ui, "rows", &mut self.input.rows, "1");
+                    ui.end_row();
+                    field(ui, "frames", &mut self.input.count, "auto");
+                }
+                field(ui, "fps", &mut self.input.fps, if found.len() > 1 { "varies" } else { "12" });
+                ui.end_row();
+            });
+            let fix = self.input.fix(found, old, px);
+            // saving the same again confirms it for the image's new size
+            let new = fix.as_ref().is_ok_and(|f| d.check_frames || *f != old.cloned().unwrap_or_default());
+            let mut say = |text: String, color| ui.add(egui::Label::new(egui::RichText::new(text).color(color)).wrap());
+            if let (Some((c, r)), true) = (self.input.read().ok().and_then(|f| f.grid()), fix.is_ok()) {
+                say(format!("frame size {} × {} px", px.0 / c, px.1 / r), p.muted);
+                let rest = [(px.0 % c, "at the right"), (px.1 % r, "at the bottom")];
+                let rest: Vec<String> = rest.iter().filter(|x| x.0 > 0).map(|(n, side)| format!("{n} px {side}")).collect();
+                if !rest.is_empty() {
+                    say(format!("Left over: {}", rest.join(", ")), p.muted);
+                }
+            }
+            if fix.as_ref().is_ok_and(|f| f.grid().is_some_and(|g| g != (1, 1))) && found.clips.len() > 1 {
+                say(format!("One clip will replace the {} there are.", found.clips.len()), p.muted);
+            }
+            if found.source == Source::Guess && old.is_none() {
+                say("These numbers start as a guess. Nothing uses them until you save.".into(), p.muted);
+            }
+            if let Err(e) = &fix {
+                say(format!("Can't be saved: {e}"), p.error);
+            } else if let Some(e) = &self.error {
+                say(format!("Not saved: {e}"), p.error);
+            }
+            let mut out = None;
+            ui.horizontal_wrapped(|ui| {
+                let why = if fix.is_ok() { "Nothing has changed" } else { "The numbers don't fit" };
+                let r = ui.add_enabled_ui(new && !saving, |ui| widgets::primary(ui, if saving { "Saving…" } else { "Save" })).inner;
+                if r.on_disabled_hover_text(why).clicked() || enter && new && !saving {
+                    out = fix.ok();
+                }
+                if !saving && d.fix.is_some() && widgets::button(ui, "Reset").on_hover_text("Forget your correction and go back to what was detected").clicked() {
+                    out = Some(Fix::default());
+                }
+                let playing = d.anim.as_ref().is_some_and(|a| a.len() > 1);
+                if !saving && sheet && playing && widgets::button(ui, "Not an animation").on_hover_text("Show the whole image as one picture").clicked() {
+                    out = Some(Fix { cols: Some(1), rows: Some(1), ..Default::default() });
+                }
+                if widgets::ghost(ui, "Close").clicked() {
+                    *self = Form::default();
+                }
+            });
+            if out.is_some() {
+                self.error = None;
+            }
+            out
+        })
+    }
+
+    /// The whole sheet is, or will be, in the place of the animation.
+    pub fn shows_sheet(&self, d: &db::Detail) -> bool {
+        self.open && detected(d).is_some_and(|x| x.0.one_image()) && !matches!(self.sheet, Some(Whole::Failed))
+    }
+
+    /// While the form is open: the whole sheet, with lines between the cells and the unused ones dimmed.
+    fn paint_sheet(&mut self, ui: &Ui, area: Rect, d: &db::Detail, player: &Player) -> bool {
+        let Some((found, _)) = detected(d).filter(|x| self.open && x.0.one_image()) else { return false };
+        let ppp = ui.ctx().pixels_per_point();
+        let sheet = self.sheet.get_or_insert_with(|| {
+            let max = ((area.width() * ppp) as u32).next_power_of_two().clamp(crate::index::THUMB, 2048);
+            Whole::Loading(player.sheet(ui.ctx(), PathBuf::from(&d.path), max))
+        });
+        if let Whole::Loading(t) = sheet {
+            match t.poll() {
+                Some(Ok(s)) => *sheet = Whole::Ready(s),
+                Some(Err(_)) => *sheet = Whole::Failed,
+                None => {}
+            }
+        }
+        let Whole::Ready(s) = sheet else { return false };
+        let Some(t) = s.texture(ui.ctx()) else { return false };
+        paint(ui, area, t);
+        let px = s.image.dimensions();
+        let Ok(fix) = self.input.read() else { return true };
+        let Some((cols, rows)) = fix.grid().filter(|_| Fix { fps: None, ..fix.clone() }.check(found, px).is_ok()) else { return true };
+        let count = fix.count.unwrap_or_else(|| match self.used {
+            Some((g, n)) if g == (cols, rows) => n,
+            _ => {
+                let n = anim::used_cells(Some(&s.image), px, cols, rows);
+                self.used = Some(((cols, rows), n));
+                n
+            }
+        });
+        let p = widgets::pal(ui);
+        let at = place(t.size, area, ppp);
+        let scale = at.size() / Vec2::new(px.0 as f32, px.1 as f32);
+        let to_screen = |v: Pos2| at.min + v.to_vec2() * scale;
+        for r in unused(px, (cols, rows), count) {
+            ui.painter().rect_filled(Rect::from_min_max(to_screen(r.min), to_screen(r.max)), 0.0, p.bg.gamma_multiply(0.75));
+        }
+        let cell = Vec2::new((px.0 / cols) as f32, (px.1 / rows) as f32);
+        let end = to_screen(Pos2::new(cell.x * cols as f32, cell.y * rows as f32));
+        let line = egui::Stroke::new(1.0, p.accent);
+        // closer lines would cover the picture
+        if cell.x * scale.x >= 3.0 {
+            for i in 0..=cols {
+                ui.painter().vline(to_screen(Pos2::new(i as f32 * cell.x, 0.0)).x, at.top()..=end.y, line);
+            }
+        }
+        if cell.y * scale.y >= 3.0 {
+            for i in 0..=rows {
+                ui.painter().hline(at.left()..=end.x, to_screen(Pos2::new(0.0, i as f32 * cell.y)).y, line);
+            }
+        }
+        true
+    }
+}
+
+/// How often a correction waits for an index run that keeps the database busy; each time takes up to 10 seconds.
+const TRIES: usize = 6;
+
+/// Stores corrections on threads: it decodes the images again, and an index run may have to finish writing first.
+#[derive(Default)]
+pub struct Saver(Vec<(String, String, mpsc::Receiver<Result<(), String>>)>);
+
+/// A correction that was stored, or not.
+pub struct Saved {
+    pub key: String,
+    pub name: String,
+    pub result: Result<(), String>,
+}
+
+impl Saver {
+    pub fn start(&mut self, ctx: &egui::Context, lib: &Library, d: &db::Detail, fix: Fix) {
+        let (tx, rx) = mpsc::channel();
+        self.0.push((d.key.clone(), d.name.clone(), rx));
+        let (lib, key, ctx) = (lib.clone(), d.key.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let mut left = TRIES;
+            let result = loop {
+                left -= 1;
+                match sprites::set_fix(&lib, &key, &fix) {
+                    Err(e) if is_busy(&e) && left > 0 => {}
+                    Err(e) if is_busy(&e) => break Err("the library is busy. Try again when the current job is done".into()),
+                    r => break r.map_err(|e| format!("{e:#}")),
+                }
+            };
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn saving(&self, key: &str) -> bool {
+        self.0.iter().any(|s| s.0 == key)
+    }
+
+    pub fn done(&mut self) -> Vec<Saved> {
+        let mut out = Vec::new();
+        self.0.retain(|(key, name, rx)| {
+            let result = match rx.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => return true,
+                Ok(r) => r,
+                Err(_) => Err("saving stopped".into()),
+            };
+            out.push(Saved { key: key.clone(), name: name.clone(), result });
+            false
+        });
+        out
+    }
+}
+
+impl Drop for Saver {
+    /// The window closes: finish what is being stored.
+    fn drop(&mut self) {
+        for s in &self.0 {
+            let _ = s.2.recv_timeout(Duration::from_secs(10));
+        }
+    }
+}
+
+fn is_busy(e: &anyhow::Error) -> bool {
+    use rusqlite::ErrorCode::*;
+    e.downcast_ref::<rusqlite::Error>().and_then(|e| e.sqlite_error_code()).is_some_and(|c| matches!(c, DatabaseBusy | DatabaseLocked))
+}
+
+// ---------------------------------------------------------------- files
 
 /// What was done to a row of the frames list.
 pub enum FrameEvent {
@@ -254,8 +728,8 @@ pub fn frames(ui: &mut Ui, cache: &mut ThumbCache, thumbs: &Path, d: &db::Detail
             }
             let r = r.on_hover_text(path);
             if r.drag_started_by(egui::PointerButton::Primary) {
-                // Windows draws it at full size: a big image gets the entry's thumbnail
-                let small = d.px_w.max(d.px_h).is_some_and(|x| x <= crate::index::THUMB as i64);
+                // Windows draws it at full size: a big image gets the entry's thumbnail, and so does a GIF
+                let small = d.format == "png" && d.px_w.max(d.px_h).is_some_and(|x| x <= crate::index::THUMB as i64);
                 let img = if small { Some(path.into()) } else { d.thumb.as_ref().map(|t| thumbs.join(format!("{t}.png"))) };
                 event = Some(FrameEvent::Drag(path.into(), img));
             }
@@ -312,6 +786,108 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn input(cols: &str, rows: &str, count: &str, fps: &str) -> Input {
+        Input { cols: cols.into(), rows: rows.into(), count: count.into(), fps: fps.into() }
+    }
+
+    fn fix(cols: Option<u32>, rows: Option<u32>, count: Option<u32>, fps: Option<f32>) -> Fix {
+        Fix { cols, rows, count, fps }
+    }
+
+    #[test]
+    fn form_starts_with_what_is_known() {
+        let px = (64, 32);
+        let still = Anim::still(Source::Still, px);
+        assert_eq!(Input::start(&still, None), input("", "", "", ""));
+        let guess = Anim { source: Source::Guess, guess: Some((4, 2)), ..still.clone() };
+        assert_eq!(Input::start(&guess, None), input("4", "2", "", ""));
+        let sheet = |n, ms| Anim::grid(Source::Json, px, (4, 2, n), ms, true);
+        assert_eq!(Input::start(&sheet(8, 83.333), None), input("4", "2", "", "12"));
+        assert_eq!(Input::start(&sheet(7, 80.0), None), input("4", "2", "7", "12.5"));
+        // the user's own numbers go first
+        assert_eq!(Input::start(&sheet(7, 80.0), Some(&fix(Some(8), Some(1), None, None))), input("8", "1", "", "12.5"));
+        assert_eq!(Input::start(&sheet(7, 80.0), Some(&fix(None, None, None, Some(5.0)))), input("4", "2", "7", "5"));
+        // frames with times of their own
+        let mut gif = Anim::plain(Source::Gif, px, anim::Frames::Embedded(2), 50.0, true);
+        assert_eq!(Input::start(&gif, None), input("", "", "", "20"));
+        gif.clips[0].ms[1] = 70.0;
+        assert_eq!(Input::start(&gif, None), input("", "", "", ""));
+    }
+
+    #[test]
+    fn form_stores_only_changes() {
+        let px = (64, 32);
+        let sheet = Anim::grid(Source::Json, px, (4, 2, 7), 83.333, true);
+        let read = |i: Input, a: &Anim, old: Option<&Fix>| i.fix(a, old, px).unwrap();
+        let start = Input::start(&sheet, None);
+        assert_eq!(read(start.clone(), &sheet, None), Fix::default());
+        // the speed alone, with either decimal sign: the grid is not stored, so the clips stay
+        assert_eq!(read(Input { fps: " 7,5 ".into(), ..start.clone() }, &sheet, None), fix(None, None, None, Some(7.5)));
+        // columns alone, and all cells instead of 7
+        assert_eq!(read(Input { cols: "8".into(), ..start.clone() }, &sheet, None), fix(Some(8), Some(2), Some(7), None));
+        assert_eq!(read(Input { count: "".into(), ..start.clone() }, &sheet, None), fix(Some(4), Some(2), None, None));
+        // a stored speed stays when only the grid changes, and the other way round
+        let old = fix(None, None, None, Some(5.0));
+        let i = Input { cols: "8".into(), ..Input::start(&sheet, Some(&old)) };
+        assert_eq!(read(i, &sheet, Some(&old)), fix(Some(8), Some(2), Some(7), Some(5.0)));
+        let old = fix(Some(2), Some(1), None, None);
+        let i = Input::start(&sheet, Some(&old));
+        assert_eq!(read(i.clone(), &sheet, Some(&old)), old);
+        assert_eq!(read(Input { fps: "3".into(), ..i }, &sheet, Some(&old)), Fix { fps: Some(3.0), ..old });
+        // a guess is stored as it is; a still that stays one is no change
+        let guess = Anim { guess: Some((4, 2)), ..Anim::still(Source::Guess, px) };
+        assert_eq!(read(Input::start(&guess, None), &guess, None), fix(Some(4), Some(2), None, None));
+        assert_eq!(read(input("1", "1", "", ""), &Anim::still(Source::Still, px), None), Fix::default());
+    }
+
+    #[test]
+    fn form_explains_mistakes() {
+        let px = (64, 32);
+        let still = Anim::still(Source::Still, px);
+        let gif = Anim::plain(Source::Gif, px, anim::Frames::Embedded(2), 50.0, true);
+        for (i, a, text) in [
+            (input("x", "1", "", ""), &still, "columns must be a whole number"),
+            (input("4", "1.5", "", ""), &still, "rows must be"),
+            (input("4", "-1", "", ""), &still, "rows must be"),
+            (input("4", "2", "99999999999", ""), &still, "frames must be"),
+            (input("4", "2", "", "fast"), &still, "the speed must be a number"),
+            (input("0", "2", "", ""), &still, "at least 1"),
+            (input("65", "1", "", ""), &still, "smaller than a pixel"),
+            (input("4", "2", "9", ""), &still, "1 to 8"),
+            (input("", "", "3", ""), &still, "needs columns and rows"),
+            (input("", "", "", "5"), &still, "only one frame"),
+            (input("", "", "", "0"), &gif, "240"),
+            (input("", "", "", "nan"), &gif, "240"),
+            (input("4294967295", "4294967295", "", ""), &still, "smaller than a pixel"),
+        ] {
+            let e = i.fix(a, None, px).unwrap_err().to_string();
+            assert!(e.contains(text), "{i:?}: {e}");
+        }
+        // one number means 1 of the other
+        assert_eq!(input("4", "", "", "").fix(&still, None, px).unwrap().grid(), Some((4, 1)));
+    }
+
+    #[test]
+    fn dims_what_no_frame_uses() {
+        let r = |x: f32, y: f32, x2: f32, y2: f32| Rect::from_min_max(pos2(x, y), pos2(x2, y2));
+        assert_eq!(unused((64, 32), (4, 2), 8), []);
+        assert_eq!(unused((64, 32), (4, 2), 6), [r(32.0, 16.0, 64.0, 32.0)]);
+        assert_eq!(unused((64, 32), (4, 2), 4), [r(0.0, 16.0, 64.0, 32.0)]);
+        // pixels left over at the right and at the bottom
+        assert_eq!(unused((66, 35), (4, 2), 5), [r(64.0, 0.0, 66.0, 17.0), r(16.0, 17.0, 66.0, 34.0), r(0.0, 34.0, 66.0, 35.0)]);
+    }
+
+    #[test]
+    fn says_how_fast() {
+        let clip = |ms: &[f32]| anim::Clip { name: String::new(), frames: (0..ms.len() as u32).collect(), ms: ms.to_vec(), loops: true };
+        let a = |clips| Anim { source: Source::Json, size: (1, 1), frames: anim::Frames::Files(4), clips, guess: None };
+        assert_eq!(timing(&a(vec![clip(&[83.333; 2])]), None), "12 fps · 83 ms a frame");
+        let two = a(vec![clip(&[83.333; 2]), clip(&[125.0; 2])]);
+        assert_eq!(timing(&two, None), "8 to 12 fps, depending on the clip");
+        assert_eq!(timing(&two, Some(1)), "8 fps · 125 ms a frame");
+        assert_eq!(timing(&a(vec![clip(&[20.0, 500.0])]), None), "20 to 500 ms, depending on the frame");
     }
 
     #[test]

@@ -192,6 +192,11 @@ pub fn field(ui: &mut Ui, text: &mut String, hint: &str, width: f32) -> Response
 
 /// Square bar slider: field track, accent fill up to the value, label left and value right.
 pub fn slider(ui: &mut Ui, value: &mut f32, range: std::ops::RangeInclusive<f32>, label: &str, width: f32) -> Response {
+    slider_noted(ui, value, range, label, |v| format!("{v:.0}"), width)
+}
+
+/// `slider` with its own text for the value.
+pub fn slider_noted(ui: &mut Ui, value: &mut f32, range: std::ops::RangeInclusive<f32>, label: &str, note: impl Fn(f32) -> String, width: f32) -> Response {
     let p = pal(ui);
     let (rect, mut resp) = ui.allocate_exact_size(egui::vec2(width, ROW), Sense::click_and_drag());
     let (lo, hi) = (*range.start(), *range.end());
@@ -205,13 +210,14 @@ pub fn slider(ui: &mut Ui, value: &mut f32, range: std::ops::RangeInclusive<f32>
             }
         }
     }
-    let t = ((*value - lo) / (hi - lo)).clamp(0.0, 1.0);
+    let t = ((*value - lo) / (hi - lo).max(f32::MIN_POSITIVE)).clamp(0.0, 1.0);
     let fill = Rect::from_min_max(rect.min, Pos2::new(rect.left() + rect.width() * t, rect.bottom()));
     ui.painter().rect_filled(rect, 0.0, p.field);
     ui.painter().rect_filled(fill, 0.0, p.accent);
+    let note = note(*value);
     let draw = |painter: &egui::Painter, c: Color32| {
         painter.text(Pos2::new(rect.left() + 6.0, rect.center().y), Align2::LEFT_CENTER, label, theme::body(), c);
-        painter.text(Pos2::new(rect.right() - 6.0, rect.center().y), Align2::RIGHT_CENTER, format!("{:.0}", *value), theme::body(), c);
+        painter.text(Pos2::new(rect.right() - 6.0, rect.center().y), Align2::RIGHT_CENTER, &note, theme::body(), c);
     };
     draw(ui.painter(), p.text);
     draw(&ui.painter().with_clip_rect(fill), p.on_accent);

@@ -1,6 +1,6 @@
 //! The library (where the index lives), folder scanning and thumbnail rendering, run as a cancellable job
 //! that reports progress through events (printed by the CLI, shown as a progress bar by the window).
-use crate::{ai, db, model, render::Renderer, sprites, tags, textures};
+use crate::{ai, db, facts, model, render::Renderer, sprites, tags, textures};
 use anyhow::Result;
 use rayon::prelude::*;
 use std::collections::{BTreeMap, HashSet};
@@ -110,6 +110,7 @@ pub fn delete_thumbs(lib: &Library, names: &[String]) {
     }
 }
 
+#[derive(Clone)]
 pub struct FileInfo {
     pub path: String,
     pub rel: String,
@@ -120,6 +121,7 @@ pub struct FileInfo {
 
 /// One model: every file with the same name in the same folder (chair.fbx, chair.glb, chair.obj).
 /// Or one sprite: an image, or the numbered frames of an animation.
+#[derive(Clone)]
 pub struct Todo {
     pub key: String,
     pub files: Vec<FileInfo>,
@@ -133,10 +135,15 @@ pub struct Todo {
 
 impl Todo {
     fn new(key: String, files: Vec<FileInfo>, sprite: Option<sprites::Info>, r: &db::Root, root_name: &str) -> Todo {
-        let sig_src: String = files.iter().map(|f| format!("{}|{}|{};", f.path, f.bytes, f.mtime)).collect();
+        let mut sig_src: String = files.iter().map(|f| format!("{}|{}|{};", f.path, f.bytes, f.mtime)).collect();
         // sprites have no front: the -Z switch must not process them again
         let flip = r.flip && sprite.is_none();
-        Todo { key, files, sig: format!("{:016x}", fnv(&sig_src)), root_id: r.id, root_name: root_name.into(), flip, sprite }
+        if let Some(info) = &sprite {
+            sig_src += &sprites::fingerprint(info);
+        }
+        let sig = format!("{:016x}", fnv(&sig_src));
+        let sig = sprite.as_ref().map(|i| sprites::sig(&sig, i.fix.as_ref())).unwrap_or(sig);
+        Todo { key, files, sig, root_id: r.id, root_name: root_name.into(), flip, sprite }
     }
 }
 
@@ -203,6 +210,7 @@ pub fn run(lib: &Library, o: &Opts, sink: &dyn Fn(Event), cancel: &AtomicBool) -
     let mut todo: Vec<Todo> = Vec::new();
     let mut removed = 0;
     let mut up_to_date = 0;
+    let fixes = sprites::fixes(&conn)?;
     for r in &roots {
         if cancel.load(Ordering::Relaxed) {
             return Ok("Cancelled".into());
@@ -219,6 +227,8 @@ pub fn run(lib: &Library, o: &Opts, sink: &dyn Fn(Event), cancel: &AtomicBool) -
         let mut groups: BTreeMap<String, Vec<FileInfo>> = BTreeMap::new();
         let mut images: Vec<FileInfo> = Vec::new();
         let mut manifests: Vec<PathBuf> = Vec::new();
+        // may tell the frames of sprites
+        let mut jsons: Vec<PathBuf> = Vec::new();
         let hidden = |e: &walkdir::DirEntry| e.depth() > 0 && e.file_name().to_string_lossy().starts_with('.');
         for e in walkdir::WalkDir::new(&root).into_iter().filter_entry(|e| !hidden(e)).flatten() {
             let p = e.path();
@@ -228,6 +238,9 @@ pub fn run(lib: &Library, o: &Opts, sink: &dyn Fn(Event), cancel: &AtomicBool) -
             }
             if r.kinds == db::Kinds::Both && e.file_name().eq_ignore_ascii_case(textures::MANIFEST) {
                 manifests.push(p.to_path_buf());
+            }
+            if r.kinds.sprites() && ext == "json" && e.metadata().is_ok_and(|m| m.len() <= facts::MAX_BYTES) {
+                jsons.push(p.to_path_buf());
             }
             let is_model = r.kinds.models() && model::EXTENSIONS.contains(&ext.as_str());
             let is_sprite = r.kinds.sprites() && sprites::EXTENSIONS.contains(&ext.as_str());
@@ -257,8 +270,14 @@ pub fn run(lib: &Library, o: &Opts, sink: &dyn Fn(Event), cancel: &AtomicBool) -
             images.retain(|f| !listed.contains(&f.path.to_lowercase()));
         }
         if !images.is_empty() {
+            jsons.extend(root.ancestors().skip(1).take(2).flat_map(facts::jsons_in));
+            let facts = facts::Facts::read(jsons, &images);
             let found = sprites::group(images, &sprites::grouped(&conn, r.id)?, &sprites::ungrouped(&conn)?, sprites::size);
-            files.extend(found.into_iter().map(|e| Todo::new(e.key, e.files, Some(e.info), r, &root_name)));
+            files.extend(found.into_iter().map(|mut e| {
+                e.info.facts = facts.about(&e.files, e.info.incomplete);
+                e.info.fix = fixes.get(&e.key).cloned();
+                Todo::new(e.key, e.files, Some(e.info), r, &root_name)
+            }));
         }
         if full {
             let present: HashSet<String> = files.iter().map(|f| f.key.clone()).collect();
@@ -463,4 +482,21 @@ fn save_thumbs(rgba: &[u8], size: u32, base: &Path) -> Result<()> {
     let small = image::imageops::resize(&rgb, SMALL, SMALL, image::imageops::FilterType::Triangle);
     save(&small, base.with_extension("s.jpg"))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A changed signature would render every model of every library again.
+    #[test]
+    fn model_signatures_never_change() {
+        let file = |name: &str, bytes, mtime| FileInfo { path: format!(r"D:\m\{name}"), rel: name.into(), ext: String::new(), bytes, mtime };
+        let r = db::Root { id: 1, path: r"D:\m".into(), flip: true, kinds: db::Kinds::Both, models: 0 };
+        let files = vec![file("Chair.glb", 10, 9), file("Chair.fbx", 11, 8)];
+        let t = Todo::new("k".into(), files.clone(), None, &r, "m");
+        assert_eq!((t.sig.as_str(), t.flip), ("7fa0175348c3783a", true));
+        let sprite = Todo::new("k".into(), files, Some(sprites::Info::default()), &r, "m");
+        assert!(sprite.sig != t.sig && !sprite.flip);
+    }
 }
