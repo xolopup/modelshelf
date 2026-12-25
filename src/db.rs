@@ -1,6 +1,7 @@
 //! SQLite storage: folders (roots), models, tags (auto + user + ai), full-text search, and the query parser.
 //! A model is all files with the same name in one folder (chair.fbx + chair.glb); its key is that path
 //! without the extension, lower case. User and AI tags are keyed by it, so they survive re-indexing.
+//! Sprites are rows of the same table with kind 'sprite' and prefixed keys (see sprites.rs), so they never meet a model's.
 use anyhow::Result;
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
 use std::path::Path;
@@ -43,12 +44,32 @@ pub fn open(path: &Path) -> Result<Connection> {
         CREATE INDEX IF NOT EXISTS tags_tag ON tags(tag);
         CREATE TABLE IF NOT EXISTS user_tags(key TEXT NOT NULL, tag TEXT NOT NULL, PRIMARY KEY(key, tag));
         CREATE TABLE IF NOT EXISTS ai_tags(key TEXT NOT NULL, tag TEXT NOT NULL, score REAL, PRIMARY KEY(key, tag));
+        CREATE TABLE IF NOT EXISTS sprite_ungrouped(key TEXT PRIMARY KEY);
         CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(name, tags, text, tokenize=\"unicode61 remove_diacritics 2\");",
     )?;
+    add_column(&c, "roots", "kinds", "TEXT NOT NULL DEFAULT 'models'")?;
+    add_column(&c, "models", "kind", "TEXT NOT NULL DEFAULT 'model'")?;
+    for col in ["px_w", "px_h", "frames"] {
+        add_column(&c, "models", col, "INTEGER")?;
+    }
     Ok(c)
 }
 
+/// Raising this rebuilds the index and drops the AI tags. New columns don't need it: use `add_column`.
 const SCHEMA: i64 = 2;
+
+/// Add a column to a table made by an older version. Does nothing if it is there.
+fn add_column(c: &Connection, table: &str, col: &str, decl: &str) -> Result<()> {
+    let there = || c.prepare("SELECT 1 FROM pragma_table_info(?1) WHERE name=?2")?.exists([table, col]);
+    if there()? {
+        return Ok(());
+    }
+    match c.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {col} {decl};")) {
+        // another modelshelf may have added it just now
+        Err(e) if !there()? => Err(e.into()),
+        _ => Ok(()),
+    }
+}
 
 /// A model's identity: its path without the extension, lower case (chair.fbx and chair.glb share it).
 pub fn model_key(path: &Path) -> String {
@@ -57,34 +78,97 @@ pub fn model_key(path: &Path) -> String {
 
 // ---------------------------------------------------------------- folders
 
+/// What a folder is searched for.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Kinds {
+    #[default]
+    Models,
+    Sprites,
+    Both,
+}
+
+impl Kinds {
+    /// As stored in the database and written on the command line.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Kinds::Models => "models",
+            Kinds::Sprites => "sprites",
+            Kinds::Both => "both",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Kinds> {
+        [Kinds::Models, Kinds::Sprites, Kinds::Both].into_iter().find(|k| k.as_str().eq_ignore_ascii_case(s))
+    }
+    pub fn models(self) -> bool {
+        self != Kinds::Sprites
+    }
+    pub fn sprites(self) -> bool {
+        self != Kinds::Models
+    }
+}
+
+/// What an entry of the index is.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Kind {
+    #[default]
+    Model,
+    Sprite,
+}
+
+impl Kind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Kind::Model => "model",
+            Kind::Sprite => "sprite",
+        }
+    }
+    fn from_db(s: &str) -> Kind {
+        if s == "sprite" { Kind::Sprite } else { Kind::Model }
+    }
+}
+
 #[derive(Clone)]
 pub struct Root {
     pub id: i64,
     pub path: String,
     /// models face -Z (Unreal exports) instead of glTF's +Z
     pub flip: bool,
+    pub kinds: Kinds,
+    /// number of entries, sprites included
     pub models: i64,
 }
 
 pub fn roots(c: &Connection) -> Result<Vec<Root>> {
     let mut st = c.prepare(
-        "SELECT r.id, r.path, r.flip, (SELECT count(*) FROM models m WHERE m.root_id=r.id) FROM roots r ORDER BY r.path COLLATE NOCASE",
+        "SELECT r.id, r.path, r.flip, (SELECT count(*) FROM models m WHERE m.root_id=r.id), r.kinds FROM roots r ORDER BY r.path COLLATE NOCASE",
     )?;
     let v = st
-        .query_map([], |r| Ok(Root { id: r.get(0)?, path: r.get(1)?, flip: r.get::<_, i64>(2)? != 0, models: r.get(3)? }))?
+        .query_map([], |r| {
+            let kinds = Kinds::parse(&r.get::<_, String>(4)?).unwrap_or_default();
+            Ok(Root { id: r.get(0)?, path: r.get(1)?, flip: r.get::<_, i64>(2)? != 0, models: r.get(3)?, kinds })
+        })?
         .collect::<Result<_, _>>()?;
     Ok(v)
 }
 
 /// Add a folder (absolute path). Returns false if it was already there.
-pub fn add_root(c: &Connection, path: &str, flip: bool) -> Result<bool> {
+pub fn add_root(c: &Connection, path: &str, flip: bool, kinds: Kinds) -> Result<bool> {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
-    let n = c.execute("INSERT OR IGNORE INTO roots(path, flip, added) VALUES(?1, ?2, ?3)", params![path, flip, now])?;
+    let n = c.execute(
+        "INSERT OR IGNORE INTO roots(path, flip, added, kinds) VALUES(?1, ?2, ?3, ?4)",
+        params![path, flip, now, kinds.as_str()],
+    )?;
     Ok(n > 0)
 }
 
 pub fn set_root_flip(c: &Connection, id: i64, flip: bool) -> Result<()> {
     c.execute("UPDATE roots SET flip=?2 WHERE id=?1", params![id, flip])?;
+    Ok(())
+}
+
+/// Entries of a kind the folder no longer holds go away with the next index run.
+pub fn set_root_kinds(c: &Connection, id: i64, kinds: Kinds) -> Result<()> {
+    c.execute("UPDATE roots SET kinds=?2 WHERE id=?1", params![id, kinds.as_str()])?;
     Ok(())
 }
 
@@ -102,8 +186,10 @@ pub fn remove_root(c: &Connection, id: i64) -> Result<Vec<String>> {
 
 // ---------------------------------------------------------------- models
 
+#[derive(Default)]
 pub struct Record<'a> {
     pub key: &'a str,
+    pub kind: Kind,
     /// the file shown (the richest of the model's files)
     pub path: &'a str,
     pub format: &'a str,
@@ -117,12 +203,17 @@ pub struct Record<'a> {
     pub bytes: u64,
     pub mtime: i64,
     pub flip: bool,
+    // mesh numbers: stored as NULL for sprites, so filters like verts<5000 leave them out
     pub verts: usize,
     pub tris: usize,
     pub bones: usize,
     pub clips: &'a [String],
     pub rigged: bool,
     pub dims: [f32; 3],
+    /// sprites: width and height in pixels
+    pub px: Option<(u32, u32)>,
+    /// sprites: number of frames (1 for a still)
+    pub frames: Option<usize>,
     pub thumb: Option<&'a str>,
     pub error: Option<&'a str>,
     pub source: Option<&'a str>,
@@ -131,19 +222,24 @@ pub struct Record<'a> {
 }
 
 pub fn upsert(c: &Connection, r: &Record) -> Result<()> {
+    let model = r.kind == Kind::Model;
+    let count = |n: usize| model.then_some(n as i64);
+    let dims = r.dims.map(|d| model.then_some(d));
     c.execute(
-        "INSERT INTO models(path,root_id,rel,name,bytes,mtime,flip,verts,tris,bones,clips,rigged,width,height,depth,thumb,error,source,clip_names,text,key,format,files,sig)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24)
+        "INSERT INTO models(path,root_id,rel,name,bytes,mtime,flip,verts,tris,bones,clips,rigged,width,height,depth,thumb,error,source,clip_names,text,key,format,files,sig,kind,px_w,px_h,frames)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28)
          ON CONFLICT(key) DO UPDATE SET path=excluded.path,format=excluded.format,files=excluded.files,sig=excluded.sig,
            root_id=excluded.root_id,rel=excluded.rel,name=excluded.name,bytes=excluded.bytes,
            mtime=excluded.mtime,flip=excluded.flip,verts=excluded.verts,tris=excluded.tris,bones=excluded.bones,clips=excluded.clips,
            rigged=excluded.rigged,width=excluded.width,height=excluded.height,depth=excluded.depth,thumb=excluded.thumb,
-           error=excluded.error,source=excluded.source,clip_names=excluded.clip_names,text=excluded.text",
+           error=excluded.error,source=excluded.source,clip_names=excluded.clip_names,text=excluded.text,
+           kind=excluded.kind,px_w=excluded.px_w,px_h=excluded.px_h,frames=excluded.frames",
         params![
-            r.path, r.root_id, r.rel, r.name, r.bytes as i64, r.mtime, r.flip, r.verts as i64, r.tris as i64, r.bones as i64,
-            r.clips.len() as i64, r.rigged, r.dims[0], r.dims[1], r.dims[2], r.thumb, r.error, r.source,
+            r.path, r.root_id, r.rel, r.name, r.bytes as i64, r.mtime, r.flip, count(r.verts), count(r.tris), count(r.bones),
+            count(r.clips.len()), r.rigged, dims[0], dims[1], dims[2], r.thumb, r.error, r.source,
             r.clips.join("\n"), r.text, r.key, r.format,
-            r.files.iter().map(|(p, b)| format!("{p}\t{b}")).collect::<Vec<_>>().join("\n"), r.sig
+            r.files.iter().map(|(p, b)| format!("{p}\t{b}")).collect::<Vec<_>>().join("\n"), r.sig,
+            r.kind.as_str(), r.px.map(|p| p.0), r.px.map(|p| p.1), r.frames.map(|n| n as i64)
         ],
     )?;
     let id: i64 = c.query_row("SELECT id FROM models WHERE key=?1", [r.key], |x| x.get(0))?;
@@ -181,7 +277,7 @@ pub fn known(c: &Connection, root_id: i64) -> Result<std::collections::HashMap<S
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
-/// Drop models of a folder whose files are all gone. Returns their thumbnail names.
+/// Drop entries of a folder whose files are all gone. Returns their thumbnail names.
 pub fn remove_missing(c: &Connection, root_id: i64, present: &std::collections::HashSet<String>) -> Result<Vec<String>> {
     let rows: Vec<(i64, String, Option<String>)> = c
         .prepare("SELECT id, key, thumb FROM models WHERE root_id=?1")?
@@ -222,12 +318,17 @@ pub struct Hit {
     pub path: String,
     pub name: String,
     pub thumb: Option<String>,
+    pub kind: Kind,
+    /// sprites: number of frames; 0 for models
+    pub frames: i64,
 }
 
 pub struct Detail {
+    pub key: String,
+    pub kind: Kind,
     pub path: String,
     pub format: String,
-    /// every file of the model: (path, bytes), the shown one included
+    /// every file of the model: (path, bytes), the shown one included; for a sprite its frames in order
     pub files: Vec<(String, i64)>,
     pub name: String,
     pub bytes: i64,
@@ -235,6 +336,10 @@ pub struct Detail {
     pub tris: i64,
     pub bones: i64,
     pub dims: [f64; 3],
+    /// width and height in pixels, number of frames: only for sprites (and no size if the file could not be read)
+    pub px_w: Option<i64>,
+    pub px_h: Option<i64>,
+    pub frames: Option<i64>,
     pub thumb: Option<String>,
     pub error: Option<String>,
     pub source: Option<String>,
@@ -245,17 +350,26 @@ pub struct Detail {
 pub fn detail(c: &Connection, id: i64) -> Result<Option<Detail>> {
     let d = c
         .query_row(
-            "SELECT path,name,bytes,verts,tris,bones,width,height,depth,thumb,error,source,clip_names,format,files FROM models WHERE id=?1",
+            "SELECT path,name,bytes,verts,tris,bones,width,height,depth,thumb,error,source,clip_names,format,files,
+               key,kind,px_w,px_h,frames FROM models WHERE id=?1",
             [id],
             |r| {
+                // NULL for sprites
+                let int = |i| r.get::<_, Option<i64>>(i).map(Option::unwrap_or_default);
+                let real = |i| r.get::<_, Option<f64>>(i).map(Option::unwrap_or_default);
                 Ok(Detail {
                     path: r.get(0)?,
                     name: r.get(1)?,
                     bytes: r.get(2)?,
-                    verts: r.get(3)?,
-                    tris: r.get(4)?,
-                    bones: r.get(5)?,
-                    dims: [r.get(6)?, r.get(7)?, r.get(8)?],
+                    verts: int(3)?,
+                    tris: int(4)?,
+                    bones: int(5)?,
+                    dims: [real(6)?, real(7)?, real(8)?],
+                    key: r.get(15)?,
+                    kind: Kind::from_db(&r.get::<_, String>(16)?),
+                    px_w: r.get(17)?,
+                    px_h: r.get(18)?,
+                    frames: r.get(19)?,
                     thumb: r.get(9)?,
                     error: r.get(10)?,
                     source: r.get(11)?,
@@ -306,6 +420,7 @@ pub fn top_tags(c: &Connection, ids: &[i64], n: usize) -> Result<Vec<(String, i6
 ///   word          prefix match on name, tags, materials, clip names, items
 ///   "two words"   phrase
 ///   key:value     exact tag (root:models, size:large, color:red, ai:chair, tag:anything)
+///   kind:sprite   only sprites (kind:model: only models)
 ///   -term         exclude (works with all of the above)
 ///   clips>10  verts<5000  tris>=1e5  bones>0  height>2  width<1  depth<1  mb>50
 pub fn search(c: &Connection, q: &str, limit: usize) -> Result<Vec<Hit>> {
@@ -328,6 +443,13 @@ pub fn search(c: &Connection, q: &str, limit: usize) -> Result<Vec<Hit>> {
             continue;
         }
         if let Some((k, v)) = t.split_once(':') {
+            // a column, not a tag: models indexed before there were sprites have no such tag
+            let kind = [Kind::Model, Kind::Sprite].into_iter().find(|x| x.as_str().eq_ignore_ascii_case(v));
+            if let (true, Some(kind)) = (k.eq_ignore_ascii_case("kind"), kind) {
+                wh.push(format!("m.kind {} ?", if neg { "<>" } else { "=" }));
+                args.push(kind.as_str().to_string().into());
+                continue;
+            }
             if !k.is_empty() && !v.is_empty() && !t.starts_with('"') {
                 let tag = if k.eq_ignore_ascii_case("tag") { v.to_lowercase() } else { t.to_lowercase() };
                 let (cmp, val) = if tag.ends_with('*') { ("LIKE", tag.trim_end_matches('*').to_string() + "%") } else { ("=", tag) };
@@ -352,11 +474,20 @@ pub fn search(c: &Connection, q: &str, limit: usize) -> Result<Vec<Hit>> {
         args.push(fts_pos.join(" AND ").into());
     }
     let sql = format!(
-        "SELECT m.id, m.path, m.name, m.thumb FROM models m {} ORDER BY m.path COLLATE NOCASE LIMIT {limit}",
+        "SELECT m.id, m.path, m.name, m.thumb, m.kind, coalesce(m.frames, 0) FROM models m {} ORDER BY m.path COLLATE NOCASE LIMIT {limit}",
         if wh.is_empty() { String::new() } else { format!("WHERE {}", wh.join(" AND ")) }
     );
     let mut st = c.prepare(&sql)?;
-    let rows = st.query_map(params_from_iter(args), |r| Ok(Hit { id: r.get(0)?, path: r.get(1)?, name: r.get(2)?, thumb: r.get(3)? }))?;
+    let rows = st.query_map(params_from_iter(args), |r| {
+        Ok(Hit {
+            id: r.get(0)?,
+            path: r.get(1)?,
+            name: r.get(2)?,
+            thumb: r.get(3)?,
+            kind: Kind::from_db(&r.get::<_, String>(4)?),
+            frames: r.get(5)?,
+        })
+    })?;
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
@@ -404,4 +535,73 @@ fn fts_term(t: &str) -> String {
     }
     let words: Vec<String> = t.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(|w| format!("\"{w}\"*")).collect();
     words.join(" AND ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The tables exactly as version 2 made them before there were sprites.
+    const V2: &str = "CREATE TABLE user_tags(key TEXT NOT NULL, tag TEXT NOT NULL, PRIMARY KEY(key, tag));
+        PRAGMA user_version = 2;
+        CREATE TABLE IF NOT EXISTS roots(id INTEGER PRIMARY KEY, path TEXT UNIQUE NOT NULL, flip INTEGER NOT NULL DEFAULT 0, added INTEGER);
+        CREATE TABLE IF NOT EXISTS models(
+            id INTEGER PRIMARY KEY, key TEXT UNIQUE NOT NULL, path TEXT NOT NULL, root_id INTEGER NOT NULL REFERENCES roots(id) ON DELETE CASCADE,
+            rel TEXT, name TEXT, format TEXT, files TEXT, sig TEXT, bytes INTEGER, mtime INTEGER, flip INTEGER,
+            verts INTEGER, tris INTEGER, bones INTEGER, clips INTEGER, rigged INTEGER,
+            width REAL, height REAL, depth REAL, thumb TEXT, error TEXT, source TEXT, clip_names TEXT, text TEXT);
+        CREATE INDEX IF NOT EXISTS models_root ON models(root_id);
+        CREATE TABLE IF NOT EXISTS tags(model_id INTEGER NOT NULL REFERENCES models(id) ON DELETE CASCADE,
+            tag TEXT NOT NULL, source TEXT NOT NULL, PRIMARY KEY(model_id, tag));
+        CREATE INDEX IF NOT EXISTS tags_tag ON tags(tag);
+        CREATE TABLE IF NOT EXISTS user_tags(key TEXT NOT NULL, tag TEXT NOT NULL, PRIMARY KEY(key, tag));
+        CREATE TABLE IF NOT EXISTS ai_tags(key TEXT NOT NULL, tag TEXT NOT NULL, score REAL, PRIMARY KEY(key, tag));
+        CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(name, tags, text, tokenize=\"unicode61 remove_diacritics 2\");
+        CREATE TABLE IF NOT EXISTS ai_embed(key TEXT PRIMARY KEY, stamp INTEGER, model TEXT, vec BLOB);";
+
+    #[test]
+    fn upgrade_keeps_everything() {
+        let dir = std::env::temp_dir().join(format!("modelshelf-upgrade-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("shelf.db");
+        let c = Connection::open(&file).unwrap();
+        c.execute_batch(V2).unwrap();
+        c.execute_batch(
+            r"INSERT INTO roots(id, path, flip, added) VALUES(1, 'D:\m', 1, 5), (2, 'D:\n', 0, 6);
+            INSERT INTO models(id, key, path, root_id, rel, name, format, files, sig, bytes, mtime, flip, verts, tris, bones, clips, rigged,
+                width, height, depth, thumb, clip_names, text)
+              VALUES(7, 'd:\m\chair', 'D:\m\Chair.glb', 1, 'Chair.glb', 'Chair', 'glb', 'D:\m\Chair.glb' || char(9) || '10', 'abc', 10, 9, 1,
+                100, 50, 0, 0, 0, 1.0, 2.0, 1.0, 'f00', '', 'wood');
+            INSERT INTO tags VALUES(7, 'static', 'auto'), (7, 'cozy', 'user'), (7, 'ai:chair', 'ai');
+            INSERT INTO fts(rowid, name, tags, text) VALUES(7, 'Chair', 'static cozy ai chair', 'wood');
+            INSERT INTO user_tags VALUES('d:\m\chair', 'cozy');
+            INSERT INTO ai_tags VALUES('d:\m\chair', 'ai:chair', 0.9);
+            INSERT INTO ai_embed VALUES('d:\m\chair', 3, 'siglip', x'0102');",
+        )
+        .unwrap();
+        drop(c);
+        for _ in 0..2 {
+            let c = open(&file).unwrap();
+            let n = |sql: &str| c.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+            assert_eq!(n("PRAGMA user_version"), 2);
+            let roots = roots(&c).unwrap();
+            assert_eq!(roots.iter().map(|r| (r.path.as_str(), r.flip, r.models, r.kinds)).collect::<Vec<_>>(), [
+                (r"D:\m", true, 1, Kinds::Models),
+                (r"D:\n", false, 0, Kinds::Models)
+            ]);
+            assert_eq!(n("SELECT count(*) FROM user_tags WHERE tag='cozy'"), 1);
+            assert_eq!(n("SELECT count(*) FROM ai_tags WHERE tag='ai:chair' AND score=0.9"), 1);
+            assert_eq!(n("SELECT count(*) FROM ai_embed WHERE stamp=3 AND vec=x'0102'"), 1);
+            for q in ["kind:model", "-kind:sprite", "ai:chair tag:cozy verts=100 height>1", "wood"] {
+                let h = search(&c, q, 10).unwrap();
+                assert_eq!(h.iter().map(|h| (h.id, h.kind)).collect::<Vec<_>>(), [(7, Kind::Model)], "{q}");
+            }
+            assert!(search(&c, "kind:sprite", 10).unwrap().is_empty());
+            let d = detail(&c, 7).unwrap().unwrap();
+            assert_eq!((d.verts, d.dims, d.px_w, d.frames, d.tags.len()), (100, [1.0, 2.0, 1.0], None, None, 3));
+            assert_eq!(known(&c, 1).unwrap()[r"d:\m\chair"], ("abc".to_string(), true));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

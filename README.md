@@ -2,9 +2,11 @@
 
 A searchable shelf for your 3D models. Point modelshelf at the folders that hold your models, and it renders a thumbnail of every model, tags each one, and gives you a fast window to search, filter, and get the file where you need it: drag it into Explorer, Blender or Resonite, copy it, or open it in a viewer.
 
+It can also hold 2D sprites: PNG images and numbered frame files. Playing animations is not there yet.
+
 Windows only. Built with Rust, wgpu and egui.
 
-- **Input:** folders with model files, as many as you like: `.glb`, `.gltf`, `.vrm`, `.fbx`, `.obj`, `.stl`, `.ply`.
+- **Input:** folders with model files, as many as you like: `.glb`, `.gltf`, `.vrm`, `.fbx`, `.obj`, `.stl`, `.ply`. A folder can hold sprites (`.png`) instead, or both.
 - **Processing:** thumbnails, automatic tags and (optionally) AI tags, for new and changed files only.
 - **What you get:** a file browser for 3D models with full-text search, tag filters and many ways to grab a file.
 
@@ -18,6 +20,18 @@ Windows only. Built with Rust, wgpu and egui.
   - Every format stays reachable from the details panel.
 - Rendering runs in the background with a progress bar and Cancel, so you can keep browsing while it works.
 - Each folder has a **faces -Z (Unreal)** switch for game exports whose models would otherwise be shown from behind.
+
+**Sprites**
+- Each folder holds models, sprites or both. The default is models, so texture files don't show up as sprites. Select a folder in the **Folders** panel to change it, or use the [command line](#command-line). If a new folder has no models but PNG images, modelshelf says so.
+- A sprite is always its own entry: `chair.png` and `chair.glb` in one folder are two entries.
+- **Numbered frames are one animated sprite.** `walk_01.png`, `walk_02.png`, `walk_03.png` become `walk`, if there are at least 3, no number is missing or used twice, and all images have the same size. Otherwise each file is its own sprite.
+- **Ungroup** in the details panel splits an animation into single sprites, **Group again** on one of them undoes it.
+- If a frame of a known animation goes missing later, it stays one entry (and keeps your tags) and gets the tag `incomplete`.
+- In a folder with both, images listed as [original textures](#original-textures-optional) of a model are left out.
+- Thumbnails keep transparency and the original pixels. Images over 512 pixels are shrunk. An animation shows the frame with the most in it.
+- The window shows sprites with sharp pixels, enlarged by whole numbers only. A number in the corner of a thumbnail is the frame count.
+- Sprites get the same path, name, format and colour tags as models, plus `animated` or `static`. They get no AI tags.
+- Not there yet: playback, GIF, sprite sheets.
 
 **Thumbnails**
 - Each model is rendered on the GPU from a 3/4 front view, about 30 files a second on a mid-range card.
@@ -45,15 +59,16 @@ Windows only. Built with Rust, wgpu and egui.
 - Filter chips show the most common tags in the current results. Click one to keep only those, right-click to hide them, click again to undo.
 
 **Getting the file**
-- **Drag** a thumbnail out of the window to copy the file into Explorer, Blender, Resonite or any app that takes files.
+- **Drag** a thumbnail out of the window to copy the file into Explorer, Blender, Resonite or any app that takes files. An animated sprite gives all its frames.
 - **Files** in the details panel lists every format of the model. Drag any of them out, or right-click for more.
+- **Frames** in the details panel lists the files of an animated sprite. Drag one out to get only that frame.
 - **Textures** in the details panel lists the original image files of a model, also swap textures that aren't embedded in it, if its exporter [listed them](#original-textures-optional). Drag them out, or use **Copy all files**.
-- **Double-click** to open the model in [F3D](https://f3d.app) if it's installed, otherwise in the default app.
+- **Double-click** to open the model in [F3D](https://f3d.app) if it's installed, otherwise in the default app. Sprites always open in the default app.
 - **Right-click** or use the buttons in the details panel: Open, Show in Explorer, Copy path, Copy file (then paste it anywhere).
 - **Command-line search** (`modelshelf search …`) prints matching paths for scripts.
 
 **Window**
-- The details panel shows size, triangle count, bones, tags and animation names.
+- The details panel shows size, triangle count, bones, tags and animation names; for sprites the pixel size and frames.
 - Keys: ↑/↓ scroll a row, PgUp/PgDn a page, Home/End jump to the top or bottom.
 - Middle-mouse autoscroll works like in a browser.
 - The look is a terminal-style UI (the Avipack TUI design system): one monospace font, 1px line boxes, square corners and purple for what is selected. Light or dark follows Windows.
@@ -96,6 +111,8 @@ $s.Save()
 
 Next time you open modelshelf, it checks all folders and processes only what is new or changed.
 
+If a folder holds 2D sprites, select it in the Folders panel and choose **sprites** or **both**.
+
 If a folder's thumbnails show models from behind (common with Unreal and other game exports), select the folder and turn on **faces -Z (Unreal)**. The folder is rendered again.
 
 ### Finding models
@@ -113,6 +130,7 @@ If a folder's thumbnails show models from behind (common with Unreal and other g
 | `format:fbx` | models that come in that format (among others) |
 | `tag:cozy` `tag:pine*` | any tag, exact or by its start |
 | `-cutout` `-root:old` | leave these out |
+| `kind:sprite` `kind:model` | only sprites, only models |
 | `clips>10` `verts<5000` `tris>1e5` `bones>0` | number filters |
 | `height>2` `width<1` `depth<1` `mb>50` | size in metres, file size in MB |
 
@@ -150,7 +168,9 @@ Everything the window does with folders also works from a terminal:
 ```powershell
 modelshelf add D:\models\props              # add a folder and process it
 modelshelf add D:\rips\somegame --unreal    # a folder whose models face -Z
-modelshelf folders                          # list folders and model counts
+modelshelf add D:\art\effects --sprites     # a folder with sprites (--both: models and sprites)
+modelshelf kind D:\art\effects both         # change what a folder holds: models, sprites or both
+modelshelf folders                          # list folders and how much is in them
 modelshelf remove D:\models\props           # take a folder out (files are untouched)
 modelshelf index                            # process new and changed files in all folders
 modelshelf index --force                    # render everything again
@@ -164,9 +184,9 @@ modelshelf textures D:\models\chair.glb     # print its original texture files
 
 | Option | What it does |
 |---|---|
-| `--force` | Render every model again. |
-| `--only TEXT` | Only models whose path contains TEXT. |
-| `--limit N` | Stop after N models (for a quick test). |
+| `--force` | Render everything again. |
+| `--only TEXT` | Only models and sprites whose path contains TEXT. |
+| `--limit N` | Stop after N models and sprites (for a quick test). |
 | `--threads N` | Render threads (default 6). |
 | `--filter point\|linear` | Texture filtering in thumbnails (default point). It is remembered, and changing it renders everything again. |
 | `--no-ai` | Skip AI tagging. |
@@ -208,11 +228,13 @@ An exporter can tell modelshelf which image files belong to which model. Put a `
 | `src/main.rs` | command line |
 | `src/index.rs` | library location, folder scanning, grouping same-named files, parallel rendering, progress events |
 | `src/model.rs` | loading every format (glTF, ufbx for FBX/OBJ, STL, PLY), rest-pose skinning, textures, picking the richest file |
+| `src/sprites.rs` | sprites: grouping numbered frames, thumbnails, tags |
 | `src/render.rs` | wgpu thumbnail renderer |
 | `src/ai.rs` | AI tagger setup and runs (Python venv in the library) |
 | `src/tags.rs` | automatic tags |
 | `src/textures.rs` | original texture lists (`modelshelf-textures.json`) |
 | `src/db.rs` | SQLite schema, full-text search and the query parser |
 | `src/gui.rs` | the window |
+| `src/sprites_ui.rs` | the window's sprite parts: sharp pictures, folder chips, frames list |
 | `src/theme.rs`, `src/widgets.rs` | Avipack TUI palettes, style and controls |
 | `classify/` | the AI tagger script and default word list (built into the exe) |

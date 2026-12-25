@@ -1,7 +1,7 @@
 //! egui browser in the Avipack TUI look: search box, tag chips, thumbnail grid, details panel.
 use crate::index::{Event, Library};
 use crate::theme::{self, Palette};
-use crate::{ai, db, index, textures, widgets};
+use crate::{ai, db, index, sprites, sprites_ui, textures, widgets};
 use std::sync::atomic::{AtomicBool, Ordering};
 use anyhow::Result;
 use eframe::egui;
@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 const HELP: &str = "words: prefix match on name, tags, materials, clip and item names\n\
 classifier tags: ai:chair ai:furniture material:metal form:handheld\n\
 \"a phrase\"   key:value exact tag (root:models, folder:props, size:large, color:red, tag:mine)\n\
+kind:sprite  kind:model   only sprites, only models\n\
 -word / -key:value excludes   tag:foo* prefix\n\
 numbers: clips>10 verts<5000 tris>1e5 bones>0 height>2 width<1 mb>50";
 
@@ -67,7 +68,7 @@ struct App {
     content_h: f32,
     grid_rect: egui::Rect,
     auto: Option<AutoScroll>,
-    /// every tag in the index with its model count (for the search dropdown)
+    /// every tag in the index, and kind:model / kind:sprite, with its number of entries (for the search dropdown)
     all_tags: Vec<(String, i64)>,
     tags_dirty: bool,
     sugg: Vec<Sugg>,
@@ -82,6 +83,11 @@ struct App {
     textures: Vec<textures::Texture>,
     /// show every texture in the details panel
     all_textures: bool,
+    /// show every frame of the selected sprite
+    all_frames: bool,
+    /// the group the selected sprite was split from
+    split_group: Option<String>,
+    image_hint: sprites_ui::ImageHint,
 }
 
 /// Textures listed per group before "Show all".
@@ -118,6 +124,7 @@ impl App {
         let thumbs = lib.thumbs();
         let total: i64 = conn.query_row("SELECT count(*) FROM models", [], |r| r.get(0)).unwrap_or(0);
         let roots = db::roots(&conn).unwrap_or_default();
+        let unit = sprites_ui::unit(&roots);
         Self {
             lib,
             thumbs,
@@ -136,7 +143,7 @@ impl App {
             selected: None,
             detail: None,
             new_tag: String::new(),
-            status: format!("{total} models"),
+            status: format!("{total} {unit}"),
             tile: 168.0,
             frame_no: 0,
             cache: ThumbCache::new(),
@@ -156,6 +163,9 @@ impl App {
             manifests: Default::default(),
             textures: vec![],
             all_textures: false,
+            all_frames: false,
+            split_group: None,
+            image_hint: Default::default(),
         }
     }
 
@@ -175,11 +185,53 @@ impl App {
     }
 
     fn select(&mut self, id: i64) {
+        self.clear_selection();
+        let Some(d) = db::detail(&self.conn, id).ok().flatten() else { return };
         self.selected = Some(id);
+        if d.kind == db::Kind::Model {
+            self.textures = self.manifests.textures(Path::new(&d.path));
+        }
+        self.split_group = sprites_ui::split_group(&self.conn, &d);
+        self.detail = Some(d);
+    }
+
+    fn clear_selection(&mut self) {
+        self.selected = None;
+        self.detail = None;
+        self.textures.clear();
+        self.split_group = None;
         self.all_clips = false;
         self.all_textures = false;
-        self.detail = db::detail(&self.conn, id).ok().flatten();
-        self.textures = self.detail.as_ref().map(|d| self.manifests.textures(Path::new(&d.path))).unwrap_or_default();
+        self.all_frames = false;
+    }
+
+    /// Read the selected entry again after the index changed. It may be gone, and its id given to another entry.
+    fn reload_selection(&mut self) {
+        let new = self.selected.and_then(|id| db::detail(&self.conn, id).ok().flatten());
+        match (&self.detail, new) {
+            (Some(old), Some(new)) if old.key == new.key => {
+                self.split_group = sprites_ui::split_group(&self.conn, &new);
+                self.detail = Some(new);
+            }
+            _ => self.clear_selection(),
+        }
+    }
+
+    /// Every file of a grid entry: all frames of an animation, else the one shown.
+    fn files_of(&self, h: &db::Hit) -> Vec<String> {
+        if h.frames > 1 {
+            if let Ok(Some(d)) = db::detail(&self.conn, h.id) {
+                if d.path == h.path {
+                    return d.files.into_iter().map(|f| f.0).collect();
+                }
+            }
+        }
+        vec![h.path.clone()]
+    }
+
+    /// F3D opens models only.
+    fn f3d_for(&self, kind: db::Kind) -> bool {
+        self.f3d.is_some() && kind == db::Kind::Model
     }
 
     fn reload_roots(&mut self) {
@@ -209,7 +261,7 @@ impl App {
             let _ = tx.send(JobMsg::Finished(r.map_err(|e| format!("{e:#}"))));
         });
         let label = match kind {
-            JobKind::Index => "Looking for models",
+            JobKind::Index => "Looking for new files",
             JobKind::SetupAi => "AI setup",
             JobKind::Classify => "AI tags",
         };
@@ -237,8 +289,10 @@ impl App {
             self.tags_dirty = true;
             self.last_query.push('\u{0}');
             self.reload_roots();
+            self.reload_selection();
         }
         if let Some(r) = finished {
+            let done = r.as_ref().is_ok_and(|s| s.starts_with('√'));
             self.status = match r {
                 Ok(s) => s,
                 Err(e) => format!("error: {e}"),
@@ -247,11 +301,13 @@ impl App {
             self.tags_dirty = true;
             self.last_query.push('\u{0}');
             self.reload_roots();
-            if let Some(id) = self.selected {
-                self.detail = db::detail(&self.conn, id).ok().flatten();
-            }
+            self.reload_selection();
+            // a thumbnail may have been missing only while the job replaced it
+            self.cache.failed.clear();
             if std::mem::take(&mut self.rescan) {
                 self.start_job(JobKind::Index);
+            } else if done {
+                self.image_hint.check(&self.roots, ctx);
             }
         } else {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
@@ -260,11 +316,14 @@ impl App {
 
     fn add_folder(&mut self, dir: &Path) {
         match index::norm_dir(dir) {
-            Ok(path) => match db::add_root(&self.conn, &path, false) {
+            Ok(path) => match db::add_root(&self.conn, &path, false, db::Kinds::Models) {
                 Ok(true) => {
                     self.status = format!("√ added {path}");
                     self.reload_roots();
                     self.sel_root = self.roots.iter().find(|r| r.path == path).map(|r| r.id);
+                    if let Some(id) = self.sel_root {
+                        self.image_hint.added(id);
+                    }
                     self.start_job(JobKind::Index);
                 }
                 Ok(false) => self.status = format!("{path} is already in the list"),
@@ -283,15 +342,14 @@ impl App {
             Err(e) => self.status = format!("error: {e}"),
         }
         self.sel_root = None;
-        self.selected = None;
-        self.detail = None;
+        self.clear_selection();
         self.tags_dirty = true;
         self.last_query.push('\u{0}');
         self.reload_roots();
     }
 
     fn pick_folder(&mut self) {
-        if let Some(d) = rfd::FileDialog::new().set_title("Add a folder with 3D models").pick_folder() {
+        if let Some(d) = rfd::FileDialog::new().set_title("Add a folder with 3D models or sprites").pick_folder() {
             self.add_folder(&d);
         }
     }
@@ -300,7 +358,7 @@ impl App {
     fn folders_panel(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let busy = self.job.is_some();
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            widgets::section(ui, "Folders", Some("Folders with 3D models (.glb, .gltf, .vrm, .fbx, .obj, .stl, .ply). They are checked for new and changed files when modelshelf starts and when you add one. You can also drop a folder on the window."), |ui| {
+            widgets::section(ui, "Folders", Some("Folders with 3D models (.glb, .gltf, .vrm, .fbx, .obj, .stl, .ply) or 2D sprites (.png). A new folder is searched for models; select it to choose sprites or both. Folders are checked for new and changed files when modelshelf starts and when you add one. You can also drop a folder on the window."), |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 let w = ui.available_width();
                 let roots = self.roots.clone();
@@ -316,11 +374,21 @@ impl App {
                         ui.spacing_mut().item_spacing.y = theme::SPACE_Y;
                         ui.add(egui::Label::new(egui::RichText::new(&r.path).color(p.muted)).wrap());
                         let tip = "Turn on for Unreal and other game exports whose thumbnails show the model from behind. The folder is rendered again.";
-                        if widgets::chip(ui, r.flip, false, "faces -Z (Unreal)", "").on_hover_text(tip).clicked() {
-                            let _ = db::set_root_flip(&self.conn, r.id, !r.flip);
-                            self.reload_roots();
-                            self.start_job(JobKind::Index);
-                        }
+                        ui.horizontal_wrapped(|ui| {
+                            if let Some(k) = sprites_ui::kind_chips(ui, r.kinds) {
+                                match db::set_root_kinds(&self.conn, r.id, k) {
+                                    Ok(()) => self.start_job(JobKind::Index),
+                                    Err(e) => self.status = format!("error: {e}"),
+                                }
+                                self.reload_roots();
+                            }
+                            if r.kinds.models() && widgets::chip(ui, r.flip, false, "faces -Z (Unreal)", "").on_hover_text(tip).clicked() {
+                                let _ = db::set_root_flip(&self.conn, r.id, !r.flip);
+                                self.reload_roots();
+                                self.start_job(JobKind::Index);
+                            }
+                        });
+                        self.image_hint.show(ui, r);
                         ui.horizontal_wrapped(|ui| {
                             let tag = format!("root:{}", name.to_lowercase());
                             if widgets::button(ui, "Show").on_hover_text(format!("Search {tag}")).clicked() {
@@ -389,11 +457,11 @@ impl App {
     fn tex(&mut self, thumb: &str, small: bool) -> Option<egui::load::SizedTexture> {
         let name = if small { format!("{thumb}.s.jpg") } else { format!("{thumb}.jpg") };
         let path = self.thumbs.join(&name);
-        self.cache.get(name, path, None, self.frame_no)
+        self.cache.get(name, path, Load::Thumb, self.frame_no)
     }
 
     /// "Textures" in the details panel: the original files, grouped by how they belong to the model.
-    fn textures_section(&mut self, ui: &mut egui::Ui, p: &Palette, pending: &mut Option<(String, Action)>, drag_out: &mut Option<(PathBuf, Option<PathBuf>)>) {
+    fn textures_section(&mut self, ui: &mut egui::Ui, p: &Palette, pending: &mut Option<(Vec<String>, Action)>, drag_out: &mut Option<Drag>) {
         let list = self.textures.clone();
         if list.is_empty() {
             return;
@@ -414,7 +482,7 @@ impl App {
                 for t in group.into_iter().take(shown) {
                     let path = t.path.to_string_lossy().to_string();
                     let name = t.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-                    let pic = self.cache.get(path.clone(), t.path.clone(), Some(256), self.frame_no);
+                    let pic = self.cache.get(path.clone(), t.path.clone(), Load::Texture(256), self.frame_no);
                     let r = widgets::image_row(ui, pic, &name, &t.note).on_hover_ui(|ui| {
                         if let Some(pic) = pic {
                             ui.add(egui::Image::from_texture(pic));
@@ -425,18 +493,14 @@ impl App {
                         }
                     });
                     if r.drag_started_by(egui::PointerButton::Primary) {
-                        *drag_out = Some((t.path.clone(), None));
+                        *drag_out = Some((vec![t.path.clone()], None));
                     }
                     if r.double_clicked() {
-                        *pending = Some((path.clone(), Action::Open));
+                        *pending = Some((vec![path.clone()], Action::Open));
                     }
                     r.context_menu(|ui| {
-                        ui.spacing_mut().item_spacing.y = 0.0;
-                        for (label, a) in [("Open", Action::Open), ("Show in Explorer", Action::Reveal), ("Copy path", Action::CopyPath), ("Copy file", Action::CopyFile)] {
-                            if widgets::menu_row(ui, false, label, "", 170.0).clicked() {
-                                *pending = Some((path.clone(), a));
-                                ui.close();
-                            }
+                        if let Some(a) = file_menu(ui, false, 1) {
+                            *pending = Some((vec![path.clone()], a));
                         }
                     });
                 }
@@ -466,7 +530,10 @@ impl App {
             self.tags_dirty = false;
             self.all_tags = self
                 .conn
-                .prepare("SELECT tag, count(*) n FROM tags GROUP BY tag ORDER BY n DESC")
+                .prepare(
+                    "SELECT tag, count(*) n FROM tags GROUP BY tag
+                     UNION ALL SELECT 'kind:' || kind, count(*) FROM models GROUP BY kind ORDER BY n DESC",
+                )
                 .and_then(|mut st| st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect())
                 .unwrap_or_default();
         }
@@ -631,22 +698,32 @@ impl App {
         (delta != 0.0).then(|| (self.scroll_y + delta).clamp(0.0, max))
     }
 
-    /// Hand the file to Windows as a copy drag (drop it in Explorer, Resonite, Blender...).
-    fn drag_out(&mut self, frame: &eframe::Frame, path: PathBuf, img: Option<PathBuf>) {
+    /// Hand files to Windows as a copy drag (drop them in Explorer, Resonite, Blender...).
+    fn drag_out(&mut self, frame: &eframe::Frame, mut files: Vec<PathBuf>, img: Option<PathBuf>) {
+        // the drag crate panics on a file that is gone
+        files.retain(|f| f.is_file());
+        if files.is_empty() {
+            self.status = "error: the file is gone. Click Check again under Folders".into();
+            return;
+        }
         let image = match img.filter(|p| p.is_file()) {
             Some(p) => drag::Image::File(p),
             None => drag::Image::Raw(Vec::new()),
         };
-        let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let name = match &files[..] {
+            [one] => one.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
+            many => format!("{} files", many.len()),
+        };
         let opts = drag::Options { mode: drag::DragMode::Copy, ..Default::default() };
-        self.status = match drag::start_drag(frame, drag::DragItem::Files(vec![path]), image, |_, _| {}, opts) {
+        self.status = match drag::start_drag(frame, drag::DragItem::Files(files), image, |_, _| {}, opts) {
             Ok(()) => format!("√ dragged {name}"),
             Err(e) => format!("drag failed: {e}"),
         };
     }
 
-    fn act(&mut self, path: &str, what: Action) {
-        let p = PathBuf::from(path);
+    /// Copying takes all files, the other actions the first.
+    fn act(&mut self, files: &[String], what: Action) {
+        let Some(p) = files.first().map(PathBuf::from) else { return };
         let rel = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         let r: Result<String> = (|| {
             match what {
@@ -669,8 +746,11 @@ impl App {
                     Ok("√ path copied".into())
                 }
                 Action::CopyFile => {
-                    copy_files_to_clipboard(&[p.to_string_lossy().to_string()])?;
-                    Ok("√ file copied - paste it in Explorer or Resonite".into())
+                    copy_files_to_clipboard(files)?;
+                    Ok(match files.len() {
+                        1 => "√ file copied - paste it in Explorer or Resonite".into(),
+                        n => format!("√ {n} files copied - paste them in a folder"),
+                    })
                 }
             }
         })();
@@ -699,13 +779,42 @@ struct Job {
     line: String,
 }
 
+/// Files to drag out of the window, and the picture shown while dragging.
+type Drag = (Vec<PathBuf>, Option<PathBuf>);
+
 #[derive(Clone, Copy)]
-enum Action {
+pub enum Action {
     Open,
     F3d,
     Reveal,
     CopyPath,
     CopyFile,
+}
+
+/// The rows of a right-click menu for a model, sprite or file. `files`: how many Copy takes.
+pub fn file_menu(ui: &mut egui::Ui, f3d: bool, files: usize) -> Option<Action> {
+    ui.spacing_mut().item_spacing.y = 0.0;
+    let mut chosen = None;
+    for (label, a) in [
+        ("Open", Action::Open),
+        ("Open in F3D", Action::F3d),
+        ("Show in Explorer", Action::Reveal),
+        ("Copy path", Action::CopyPath),
+        (copy_label(files), Action::CopyFile),
+    ] {
+        if matches!(a, Action::F3d) && !f3d {
+            continue;
+        }
+        if widgets::menu_row(ui, false, label, "", 170.0).clicked() {
+            chosen = Some(a);
+            ui.close();
+        }
+    }
+    chosen
+}
+
+fn copy_label(files: usize) -> &'static str {
+    if files > 1 { "Copy all frames" } else { "Copy file" }
 }
 
 /// Start a program without handing it our std handles: the window-mode exe has freed its
@@ -715,7 +824,7 @@ fn spawn(cmd: &mut std::process::Command) -> std::io::Result<()> {
     cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map(|_| ())
 }
 
-fn fmt_size(b: i64) -> String {
+pub fn fmt_size(b: i64) -> String {
     if b >= 1 << 20 {
         format!("{:.1} MB", b as f64 / 1048576.0)
     } else {
@@ -761,7 +870,7 @@ fn source_word(s: &str) -> &'static str {
         "item" => "game item name",
         "path" => "from the folder path",
         "name" => "from the file name",
-        _ => "from the model file",
+        _ => "from the file itself",
     }
 }
 
@@ -783,8 +892,8 @@ impl eframe::App for App {
         self.frame_no += 1;
         let ctx = ui.ctx().clone();
         let p = Palette::of(&ctx);
-        let mut pending: Option<(String, Action)> = None;
-        let mut drag_out: Option<(PathBuf, Option<PathBuf>)> = None;
+        let mut pending: Option<(Vec<String>, Action)> = None;
+        let mut drag_out: Option<Drag> = None;
         let pad = |x: i8, y: i8| egui::Frame::NONE.fill(p.bg).inner_margin(egui::Margin::symmetric(x, y));
 
         egui::Panel::top("search").frame(pad(12, 8)).show(ui, |ui| {
@@ -861,7 +970,7 @@ impl eframe::App for App {
                     self.query.clear();
                 }
                 widgets::tip(ui, HELP);
-                ui.label(egui::RichText::new(format!("{} models", self.hits.len())).color(p.muted));
+                ui.label(egui::RichText::new(format!("{} {}", self.hits.len(), sprites_ui::unit(&self.roots))).color(p.muted));
                 widgets::slider(ui, &mut self.tile, 96.0..=320.0, "size", 120.0).on_hover_text("Thumbnail size");
             });
             ui.add_space(2.0);
@@ -930,7 +1039,7 @@ impl eframe::App for App {
                 ui.label(egui::RichText::new(&self.status).color(col));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let total: i64 = self.roots.iter().map(|r| r.models).sum();
-                    ui.label(egui::RichText::new(format!("{} folders · {total} models", self.roots.len())).color(p.muted));
+                    ui.label(egui::RichText::new(format!("{} folders · {total} {}", self.roots.len(), sprites_ui::unit(&self.roots))).color(p.muted));
                 });
             });
         });
@@ -943,12 +1052,15 @@ impl eframe::App for App {
 
         egui::Panel::right("detail").resizable(true).default_size(380.0).min_size(300.0).frame(pad(12, 12)).show(ui, |ui| {
             let Some(d) = self.detail.take() else {
-                ui.label(egui::RichText::new("Select a model to see it here.").color(p.muted));
+                ui.label(egui::RichText::new("Select a model or sprite to see it here.").color(p.muted));
                 return;
             };
             let id = self.selected.unwrap_or_default();
+            let sprite = d.kind == db::Kind::Sprite;
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                if let Some(t) = &d.thumb {
+                if let (true, Some(t)) = (sprite, &d.thumb) {
+                    sprites_ui::preview(ui, &mut self.cache, &self.thumbs, t, self.frame_no);
+                } else if let Some(t) = &d.thumb {
                     let w = ui.available_width();
                     let (rect, _) = ui.allocate_exact_size(egui::vec2(w, w), egui::Sense::hover());
                     if let Some(st) = self.tex(t, false) {
@@ -962,77 +1074,92 @@ impl eframe::App for App {
                 if let Some(e) = &d.error {
                     ui.add(egui::Label::new(egui::RichText::new(format!("Can't read this file: {e}")).color(p.error)).wrap());
                 }
+                if sprite {
+                    sprites_ui::incomplete_note(ui, &d);
+                }
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
-                    let main = if self.f3d.is_some() { ("Open in F3D", Action::F3d) } else { ("Open", Action::Open) };
+                    let f3d = self.f3d_for(d.kind);
+                    // Copy takes all frames of an animation, but only the shown file of a model
+                    let files: Vec<String> = if sprite { d.files.iter().map(|f| f.0.clone()).collect() } else { vec![d.path.clone()] };
+                    let main = if f3d { ("Open in F3D", Action::F3d) } else { ("Open", Action::Open) };
                     if widgets::primary(ui, main.0).on_hover_text("Double-clicking a thumbnail does the same").clicked() {
-                        pending = Some((d.path.clone(), main.1));
+                        pending = Some((files.clone(), main.1));
                     }
-                    let mut acts = vec![("Show in Explorer", Action::Reveal), ("Copy path", Action::CopyPath), ("Copy file", Action::CopyFile)];
-                    if self.f3d.is_some() {
+                    let mut acts = vec![("Show in Explorer", Action::Reveal), ("Copy path", Action::CopyPath), (copy_label(files.len()), Action::CopyFile)];
+                    if f3d {
                         acts.insert(0, ("Open", Action::Open));
                     }
                     for (label, a) in acts {
                         if widgets::button(ui, label).clicked() {
-                            pending = Some((d.path.clone(), a));
+                            pending = Some((files.clone(), a));
+                        }
+                    }
+                    if sprite {
+                        match sprites_ui::group_button(ui, &self.conn, &d, self.split_group.as_deref()) {
+                            Some(Ok(())) => self.start_job(JobKind::Index),
+                            Some(Err(e)) => self.status = format!("error: {e}"),
+                            None => {}
                         }
                     }
                 });
                 ui.add_space(theme::SECTION);
-                let files_tip = "Every file of this model: same name, different format. The one marked shown is the richest (animations, skeleton, textures). Drag any of them out, or right-click for more.";
-                widgets::section(ui, "Files", Some(files_tip), |ui| {
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    let w = ui.available_width();
-                    let small = d.thumb.as_ref().map(|t| self.thumbs.join(format!("{t}.s.jpg")));
-                    let mut files = d.files.clone();
-                    if files.is_empty() {
-                        files.push((d.path.clone(), d.bytes));
+                if sprite {
+                    sprites_ui::facts(ui, &d);
+                    match sprites_ui::frames(ui, &mut self.cache, &self.thumbs, &d, &mut self.all_frames, self.frame_no) {
+                        Some(sprites_ui::FrameEvent::Act(path, a)) => pending = Some((vec![path], a)),
+                        Some(sprites_ui::FrameEvent::Drag(path, img)) => drag_out = Some((vec![path], img)),
+                        None => {}
                     }
-                    for (fp, bytes) in &files {
-                        let ext = Path::new(fp).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-                        let shown = fp == &d.path;
-                        let note = format!("{}{}", fmt_size(*bytes), if shown { " · shown" } else { "" });
-                        let r = widgets::list_row(ui, false, &format!(".{ext}"), &note, w, egui::Sense::click_and_drag())
-                            .on_hover_text(format!("{fp}\nDrag it out, or right-click for more"));
-                        if r.drag_started_by(egui::PointerButton::Primary) {
-                            drag_out = Some((PathBuf::from(fp), small.clone()));
+                } else {
+                    let files_tip = "Every file of this model: same name, different format. The one marked shown is the richest (animations, skeleton, textures). Drag any of them out, or right-click for more.";
+                    widgets::section(ui, "Files", Some(files_tip), |ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        let w = ui.available_width();
+                        let small = d.thumb.as_ref().map(|t| self.thumbs.join(format!("{t}.s.jpg")));
+                        let mut files = d.files.clone();
+                        if files.is_empty() {
+                            files.push((d.path.clone(), d.bytes));
                         }
-                        if r.double_clicked() {
-                            pending = Some((fp.clone(), Action::Open));
-                        }
-                        r.context_menu(|ui| {
-                            ui.spacing_mut().item_spacing.y = 0.0;
-                            for (label, a) in [("Open", Action::Open), ("Open in F3D", Action::F3d), ("Show in Explorer", Action::Reveal), ("Copy path", Action::CopyPath), ("Copy file", Action::CopyFile)] {
-                                if matches!(a, Action::F3d) && self.f3d.is_none() {
-                                    continue;
-                                }
-                                if widgets::menu_row(ui, false, label, "", 170.0).clicked() {
-                                    pending = Some((fp.clone(), a));
-                                    ui.close();
-                                }
+                        for (fp, bytes) in &files {
+                            let ext = Path::new(fp).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+                            let shown = fp == &d.path;
+                            let note = format!("{}{}", fmt_size(*bytes), if shown { " · shown" } else { "" });
+                            let r = widgets::list_row(ui, false, &format!(".{ext}"), &note, w, egui::Sense::click_and_drag())
+                                .on_hover_text(format!("{fp}\nDrag it out, or right-click for more"));
+                            if r.drag_started_by(egui::PointerButton::Primary) {
+                                drag_out = Some((vec![PathBuf::from(fp)], small.clone()));
                             }
-                        });
-                    }
-                });
-                self.textures_section(ui, &p, &mut pending, &mut drag_out);
-                widgets::section(ui, "Model", None, |ui| {
-                    egui::Grid::new("stats").num_columns(2).spacing(egui::vec2(12.0, 5.0)).show(ui, |ui| {
-                        let row = |ui: &mut egui::Ui, k: &str, v: String| {
-                            ui.label(egui::RichText::new(k).color(p.muted));
-                            ui.add(egui::Label::new(egui::RichText::new(v).color(p.text)).wrap());
-                            ui.end_row();
-                        };
-                        row(ui, "size", format!("{:.2} × {:.2} × {:.2} m", d.dims[0], d.dims[1], d.dims[2]));
-                        row(ui, "mesh", format!("{} verts · {} tris", d.verts, d.tris));
-                        if d.bones > 0 {
-                            row(ui, "bones", d.bones.to_string());
-                        }
-                        row(ui, "file", format!(".{} · {}", d.format, fmt_size(d.bytes)));
-                        if let Some(s) = &d.source {
-                            row(ui, "source", s.clone());
+                            if r.double_clicked() {
+                                pending = Some((vec![fp.clone()], Action::Open));
+                            }
+                            r.context_menu(|ui| {
+                                if let Some(a) = file_menu(ui, self.f3d.is_some(), 1) {
+                                    pending = Some((vec![fp.clone()], a));
+                                }
+                            });
                         }
                     });
-                });
+                    self.textures_section(ui, &p, &mut pending, &mut drag_out);
+                    widgets::section(ui, "Model", None, |ui| {
+                        egui::Grid::new("stats").num_columns(2).spacing(egui::vec2(12.0, 5.0)).show(ui, |ui| {
+                            let row = |ui: &mut egui::Ui, k: &str, v: String| {
+                                ui.label(egui::RichText::new(k).color(p.muted));
+                                ui.add(egui::Label::new(egui::RichText::new(v).color(p.text)).wrap());
+                                ui.end_row();
+                            };
+                            row(ui, "size", format!("{:.2} × {:.2} × {:.2} m", d.dims[0], d.dims[1], d.dims[2]));
+                            row(ui, "mesh", format!("{} verts · {} tris", d.verts, d.tris));
+                            if d.bones > 0 {
+                                row(ui, "bones", d.bones.to_string());
+                            }
+                            row(ui, "file", format!(".{} · {}", d.format, fmt_size(d.bytes)));
+                            if let Some(s) = &d.source {
+                                row(ui, "source", s.clone());
+                            }
+                        });
+                    });
+                }
                 let mut remove: Option<String> = None;
                 widgets::section(
                     ui,
@@ -1125,8 +1252,10 @@ impl eframe::App for App {
                         self.pick_folder();
                     }
                     ui.add_space(6.0);
-                    ui.label(egui::RichText::new("or drop a folder with 3D models on this window").color(p.muted));
+                    ui.label(egui::RichText::new("or drop a folder with 3D models or sprites on this window").color(p.muted));
                 });
+            } else if self.hits.is_empty() && self.job.is_none() && self.query.trim().is_empty() {
+                ui.label(egui::RichText::new("Nothing found in your folders. Select one under Folders to choose whether it holds models, sprites or both.").color(p.muted));
             } else if self.hits.is_empty() && self.job.is_none() {
                 ui.label(egui::RichText::new("Nothing matches. Remove a filter or check the spelling.").color(p.muted));
             }
@@ -1141,12 +1270,19 @@ impl eframe::App for App {
                             let label_rect = egui::Rect::from_min_size(egui::pos2(rect.min.x, rect.min.y + tile), egui::vec2(tile, label_h));
                             let sel = self.selected == Some(h.id);
                             let hov = resp.hovered();
-                            if let Some(t) = &h.thumb {
+                            if let (db::Kind::Sprite, Some(t)) = (h.kind, &h.thumb) {
+                                if let Some(st) = sprites_ui::thumb(ui, &mut self.cache, &self.thumbs, t, tile, self.frame_no) {
+                                    sprites_ui::paint(ui, img_rect.shrink(1.0), st);
+                                }
+                            } else if let Some(t) = &h.thumb {
                                 if let Some(st) = self.tex(t, tile <= 200.0) {
                                     egui::Image::from_texture(st).paint_at(ui, img_rect);
                                 }
                             } else {
                                 ui.painter().text(img_rect.center(), egui::Align2::CENTER_CENTER, "no preview", theme::body(), p.muted);
+                            }
+                            if h.frames > 1 {
+                                sprites_ui::badge(ui, img_rect, h.frames);
                             }
                             let (fg, frame_col) = if sel {
                                 ui.painter().rect_filled(label_rect, 0.0, p.accent);
@@ -1174,19 +1310,13 @@ impl eframe::App for App {
                                 clicked = Some((h.id, true));
                             }
                             if resp.drag_started_by(egui::PointerButton::Primary) {
-                                let small = h.thumb.as_ref().map(|t| self.thumbs.join(format!("{t}.s.jpg")));
-                                drag_out = Some((PathBuf::from(&h.path), small));
+                                let ext = if h.kind == db::Kind::Sprite { "png" } else { "s.jpg" };
+                                let small = h.thumb.as_ref().map(|t| self.thumbs.join(format!("{t}.{ext}")));
+                                drag_out = Some((self.files_of(&h).into_iter().map(PathBuf::from).collect(), small));
                             }
                             resp.context_menu(|ui| {
-                                ui.spacing_mut().item_spacing.y = 0.0;
-                                for (label, a) in [("Open", Action::Open), ("Open in F3D", Action::F3d), ("Show in Explorer", Action::Reveal), ("Copy path", Action::CopyPath), ("Copy file", Action::CopyFile)] {
-                                    if matches!(a, Action::F3d) && self.f3d.is_none() {
-                                        continue;
-                                    }
-                                    if widgets::menu_row(ui, false, label, "", 170.0).clicked() {
-                                        pending = Some((h.path.clone(), a));
-                                        ui.close();
-                                    }
+                                if let Some(a) = file_menu(ui, self.f3d_for(h.kind), h.frames.max(1) as usize) {
+                                    pending = Some((self.files_of(&h), a));
                                 }
                             });
                         }
@@ -1201,15 +1331,16 @@ impl eframe::App for App {
             if let Some((id, open)) = clicked {
                 self.select(id);
                 if open {
-                    let rel = self.hits.iter().find(|h| h.id == id).map(|h| h.path.clone()).unwrap_or_default();
-                    let a = if self.f3d.is_some() { Action::F3d } else { Action::Open };
-                    pending = Some((rel, a));
+                    if let Some(h) = self.hits.iter().find(|h| h.id == id) {
+                        let a = if self.f3d_for(h.kind) { Action::F3d } else { Action::Open };
+                        pending = Some((vec![h.path.clone()], a));
+                    }
                 }
             }
         });
 
-        if let Some((rel, a)) = pending {
-            self.act(&rel, a);
+        if let Some((files, a)) = pending {
+            self.act(&files, a);
         }
 
         // folders dropped on the window
@@ -1265,42 +1396,66 @@ impl eframe::App for App {
             }
         }
         self.pump_job(&ctx);
-        if let Some((path, img)) = drag_out {
-            self.drag_out(frame, path, img);
+        if let Some(s) = self.image_hint.poll(&self.roots) {
+            self.status = s;
+        }
+        if let Some((files, img)) = drag_out {
+            self.drag_out(frame, files, img);
         }
         self.cache.pump(&ctx, self.frame_no);
     }
 }
 
-/// Decodes thumbnails and texture previews on worker threads and keeps a bounded set of GPU textures.
-struct ThumbCache {
+/// What a picture is, which decides how it is decoded and drawn. The number: shrink it to this many pixels.
+#[derive(Clone, Copy)]
+pub enum Load {
+    /// a model's thumbnail
+    Thumb,
+    /// a model's texture file
+    Texture(u32),
+    /// keeps its transparency, and its pixels stay sharp when it is enlarged
+    Sprite(Option<u32>),
+}
+
+impl Load {
+    fn options(self) -> egui::TextureOptions {
+        match self {
+            Load::Sprite(_) => egui::TextureOptions { magnification: egui::TextureFilter::Nearest, ..egui::TextureOptions::LINEAR },
+            _ => egui::TextureOptions::LINEAR,
+        }
+    }
+}
+
+/// Decodes thumbnails, sprites and texture previews on worker threads and keeps a bounded set of GPU textures.
+pub struct ThumbCache {
     tex: HashMap<String, (egui::TextureHandle, u64)>,
     pending: HashSet<String>,
     failed: HashSet<String>,
-    req: mpsc::Sender<(String, PathBuf, Option<u32>)>,
-    done: mpsc::Receiver<(String, Option<egui::ColorImage>)>,
+    req: mpsc::Sender<(String, PathBuf, Load)>,
+    done: mpsc::Receiver<(String, Load, Option<egui::ColorImage>)>,
 }
 
 impl ThumbCache {
     fn new() -> Self {
-        let (req, req_rx) = mpsc::channel::<(String, PathBuf, Option<u32>)>();
+        let (req, req_rx) = mpsc::channel::<(String, PathBuf, Load)>();
         let (done_tx, done) = mpsc::channel();
         let req_rx = Arc::new(Mutex::new(req_rx));
         for _ in 0..4 {
             let (rx, tx) = (req_rx.clone(), done_tx.clone());
             std::thread::spawn(move || loop {
                 let job = rx.lock().unwrap().recv();
-                let Ok((key, path, max)) = job else { return };
+                let Ok((key, path, load)) = job else { return };
                 let img = image::open(&path).ok().map(|im| {
-                    let im = match max {
+                    let im = match load {
                         // a texture: shrink it, and ignore its alpha, which often holds a mask
-                        Some(m) if im.width().max(im.height()) > m => image::DynamicImage::from(im.to_rgb8()).thumbnail(m, m).to_rgba8(),
-                        Some(_) => image::DynamicImage::from(im.to_rgb8()).to_rgba8(),
-                        None => im.to_rgba8(),
+                        Load::Texture(m) if im.width().max(im.height()) > m => image::DynamicImage::from(im.to_rgb8()).thumbnail(m, m).to_rgba8(),
+                        Load::Texture(_) => image::DynamicImage::from(im.to_rgb8()).to_rgba8(),
+                        Load::Sprite(Some(m)) => sprites::shrink(im.to_rgba8(), m),
+                        Load::Thumb | Load::Sprite(None) => im.to_rgba8(),
                     };
                     egui::ColorImage::from_rgba_unmultiplied([im.width() as usize, im.height() as usize], im.as_raw())
                 });
-                if tx.send((key, img)).is_err() {
+                if tx.send((key, load, img)).is_err() {
                     return;
                 }
             });
@@ -1308,15 +1463,14 @@ impl ThumbCache {
         Self { tex: HashMap::new(), pending: HashSet::new(), failed: HashSet::new(), req, done }
     }
 
-    /// `max`: shrink to this many pixels (for texture files; thumbnails are small already).
-    fn get(&mut self, key: String, path: PathBuf, max: Option<u32>, frame: u64) -> Option<egui::load::SizedTexture> {
+    pub fn get(&mut self, key: String, path: PathBuf, load: Load, frame: u64) -> Option<egui::load::SizedTexture> {
         if let Some((h, f)) = self.tex.get_mut(&key) {
             *f = frame;
             return Some(egui::load::SizedTexture::from_handle(h));
         }
         if !self.pending.contains(&key) && !self.failed.contains(&key) {
             self.pending.insert(key.clone());
-            let _ = self.req.send((key, path, max));
+            let _ = self.req.send((key, path, load));
         }
         None
     }
@@ -1324,11 +1478,11 @@ impl ThumbCache {
     /// Upload finished decodes, drop textures unused for a while, keep repainting while loading.
     fn pump(&mut self, ctx: &egui::Context, frame: u64) {
         for _ in 0..64 {
-            let Ok((key, img)) = self.done.try_recv() else { break };
+            let Ok((key, load, img)) = self.done.try_recv() else { break };
             self.pending.remove(&key);
             match img {
                 Some(img) => {
-                    let h = ctx.load_texture(&key, img, egui::TextureOptions::LINEAR);
+                    let h = ctx.load_texture(&key, img, load.options());
                     self.tex.insert(key, (h, frame));
                 }
                 None => {

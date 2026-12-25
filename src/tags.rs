@@ -54,13 +54,13 @@ pub fn size_class(max_dim: f32) -> &'static str {
     }
 }
 
-/// Dominant colors of the visible pixels of a rendered thumbnail.
-pub fn colors(rgba: &[u8]) -> Vec<&'static str> {
+/// Dominant colors of the visible pixels (alpha of at least `min_alpha`) of a thumbnail.
+pub fn colors(rgba: &[u8], min_alpha: u8) -> Vec<&'static str> {
     const NAMES: [&str; 12] = ["black", "white", "grey", "red", "orange", "yellow", "green", "cyan", "blue", "purple", "pink", "brown"];
     let mut counts = [0u32; 12];
     let mut total = 0u32;
     for px in rgba.chunks_exact(4) {
-        if px[3] < 200 {
+        if px[3] < min_alpha {
             continue;
         }
         let (r, g, b) = (px[0] as f32 / 255.0, px[1] as f32 / 255.0, px[2] as f32 / 255.0);
@@ -120,40 +120,61 @@ pub fn derive_error(rel: &str, root_name: &str, formats: &[String]) -> Vec<(Stri
     v
 }
 
-/// `rel`: path inside the added folder (forward slashes), `root_name`: that folder's name.
-/// `formats`: extensions of all the model's files (chair.fbx + chair.glb -> fbx, glb).
-pub fn derive(rel: &str, root_name: &str, m: &Model, colors: &[&str], items: &[String], formats: &[String]) -> Tagged {
-    let mut tags: Vec<(String, &'static str)> = Vec::new();
-    let mut seen = BTreeSet::new();
-    let mut add = |t: String, src: &'static str, tags: &mut Vec<(String, &'static str)>| {
-        if seen.insert(t.clone()) {
-            tags.push((t, src));
+/// Tags in the order they were added, each once.
+#[derive(Default)]
+pub struct TagSet {
+    seen: BTreeSet<String>,
+    pub tags: Vec<(String, &'static str)>,
+}
+
+impl TagSet {
+    pub fn add(&mut self, t: impl Into<String>, src: &'static str) {
+        let t = t.into();
+        if self.seen.insert(t.clone()) {
+            self.tags.push((t, src));
         }
-    };
-    let parts: Vec<&str> = rel.split(['/', '\\']).collect();
-    add(format!("root:{root_name}"), "auto", &mut tags);
-    if parts.len() > 1 {
-        add(format!("folder:{}", parts[0].to_lowercase()), "auto", &mut tags);
     }
-    let file = parts.last().copied().unwrap_or("");
-    let name = file.rsplit_once('.').map(|(n, _)| n).unwrap_or(file);
+    pub fn add_colors(&mut self, colors: &[&str]) {
+        for c in colors {
+            self.add(format!("color:{c}"), "color");
+        }
+    }
+}
+
+/// The tags every entry gets from where it is and what it is called: root, folder, formats, path and name words.
+pub fn base(rel: &str, root_name: &str, name: &str, formats: &[String]) -> TagSet {
+    let mut set = TagSet::default();
+    let parts: Vec<&str> = rel.split(['/', '\\']).collect();
+    set.add(format!("root:{root_name}"), "auto");
+    if parts.len() > 1 {
+        set.add(format!("folder:{}", parts[0].to_lowercase()), "auto");
+    }
     for f in formats {
-        add(format!("format:{f}"), "auto", &mut tags);
+        set.add(format!("format:{f}"), "auto");
     }
 
     // Folder words (after an Unreal "Content" folder if there is one).
     let start = parts.iter().position(|p| p.eq_ignore_ascii_case("content")).map(|i| i + 1).unwrap_or(0);
     for dir in parts.iter().take(parts.len().saturating_sub(1)).skip(start) {
         for w in words(dir) {
-            add(w, "path", &mut tags);
+            set.add(w, "path");
         }
     }
     for w in words(name) {
-        add(w, "name", &mut tags);
+        set.add(w, "name");
     }
     if parts.iter().take(2).any(|p| p.eq_ignore_ascii_case("engine")) {
-        add("engine".into(), "auto", &mut tags);
+        set.add("engine", "auto");
     }
+    set
+}
+
+/// `rel`: path inside the added folder (forward slashes), `root_name`: that folder's name.
+/// `formats`: extensions of all the model's files (chair.fbx + chair.glb -> fbx, glb).
+pub fn derive(rel: &str, root_name: &str, m: &Model, colors: &[&str], items: &[String], formats: &[String]) -> Tagged {
+    let file = rel.rsplit(['/', '\\']).next().unwrap_or("");
+    let name = file.rsplit_once('.').map(|(n, _)| n).unwrap_or(file);
+    let mut set = base(rel, root_name, name, formats);
 
     let kind = if !m.clips.is_empty() {
         "animated"
@@ -162,41 +183,39 @@ pub fn derive(rel: &str, root_name: &str, m: &Model, colors: &[&str], items: &[S
     } else {
         "static"
     };
-    add(kind.into(), "auto", &mut tags);
+    set.add(kind, "auto");
     if m.rigged {
-        add("rigged".into(), "auto", &mut tags);
+        set.add("rigged", "auto");
     }
     if m.animation_library_for.is_some() {
-        add("animlib".into(), "auto", &mut tags);
+        set.add("animlib", "auto");
     }
     let dims = m.bbox_max - m.bbox_min;
-    add(format!("size:{}", size_class(dims.max_element())), "auto", &mut tags);
+    set.add(format!("size:{}", size_class(dims.max_element())), "auto");
     if m.vertex_count == 0 {
-        add("empty".into(), "auto", &mut tags);
+        set.add("empty", "auto");
     }
 
     let used: BTreeSet<usize> = m.prims.iter().filter_map(|p| p.material).collect();
     let mats: Vec<_> = used.iter().filter_map(|i| m.materials.get(*i)).collect();
     if mats.iter().any(|x| x.alpha == Alpha::Blend) {
-        add("transparent".into(), "auto", &mut tags);
+        set.add("transparent", "auto");
     }
     if mats.iter().any(|x| matches!(x.alpha, Alpha::Mask(_))) {
-        add("cutout".into(), "auto", &mut tags);
+        set.add("cutout", "auto");
     }
     if mats.iter().any(|x| x.emissive_image.is_some() || x.emissive_factor.iter().any(|v| *v > 0.01)) {
-        add("emissive".into(), "auto", &mut tags);
+        set.add("emissive", "auto");
     }
     if mats.iter().any(|x| x.double_sided) {
-        add("doublesided".into(), "auto", &mut tags);
+        set.add("doublesided", "auto");
     }
     if !mats.is_empty() && mats.iter().all(|x| x.base_image.is_none()) {
-        add("untextured".into(), "auto", &mut tags);
+        set.add("untextured", "auto");
     }
-    for c in colors {
-        add(format!("color:{c}"), "color", &mut tags);
-    }
+    set.add_colors(colors);
     for it in items {
-        add(format!("item:{}", it.to_lowercase()), "item", &mut tags);
+        set.add(format!("item:{}", it.to_lowercase()), "item");
     }
 
     let mut text = String::new();
@@ -223,7 +242,7 @@ pub fn derive(rel: &str, root_name: &str, m: &Model, colors: &[&str], items: &[S
     if let Some(s) = &m.source_asset {
         text.push_str(s);
     }
-    Tagged { tags, text }
+    Tagged { tags: set.tags, text }
 }
 
 #[cfg(test)]

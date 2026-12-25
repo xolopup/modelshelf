@@ -73,7 +73,7 @@ def open_db(path):
 def embed_missing(c, thumbs, model, preprocess, dev, batch):
     have = {r: (s, m) for r, s, m in c.execute("SELECT key, stamp, model FROM ai_embed")}
     todo = []
-    for rel, thumb in c.execute("SELECT key, thumb FROM models WHERE thumb IS NOT NULL"):
+    for rel, thumb in c.execute("SELECT key, thumb FROM models WHERE thumb IS NOT NULL AND kind='model'"):
         p = os.path.join(thumbs, thumb + ".jpg")
         try:
             stamp = int(os.stat(p).st_mtime)

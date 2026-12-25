@@ -1,6 +1,6 @@
 //! The library (where the index lives), folder scanning and thumbnail rendering, run as a cancellable job
 //! that reports progress through events (printed by the CLI, shown as a progress bar by the window).
-use crate::{ai, db, model, render::Renderer, tags};
+use crate::{ai, db, model, render::Renderer, sprites, tags, textures};
 use anyhow::Result;
 use rayon::prelude::*;
 use std::collections::{BTreeMap, HashSet};
@@ -104,33 +104,49 @@ pub fn thumb_name(key: &str) -> String {
 pub fn delete_thumbs(lib: &Library, names: &[String]) {
     let dir = lib.thumbs();
     for n in names {
-        let _ = std::fs::remove_file(dir.join(format!("{n}.jpg")));
-        let _ = std::fs::remove_file(dir.join(format!("{n}.s.jpg")));
+        for ext in ["jpg", "s.jpg", "png"] {
+            let _ = std::fs::remove_file(dir.join(format!("{n}.{ext}")));
+        }
     }
 }
 
-struct FileInfo {
-    path: String,
-    rel: String,
-    ext: String,
-    bytes: u64,
-    mtime: i64,
+pub struct FileInfo {
+    pub path: String,
+    pub rel: String,
+    pub ext: String,
+    pub bytes: u64,
+    pub mtime: i64,
 }
 
 /// One model: every file with the same name in the same folder (chair.fbx, chair.glb, chair.obj).
-struct Todo {
-    key: String,
-    files: Vec<FileInfo>,
-    sig: String,
-    root_id: i64,
-    root_name: String,
-    flip: bool,
+/// Or one sprite: an image, or the numbered frames of an animation.
+pub struct Todo {
+    pub key: String,
+    pub files: Vec<FileInfo>,
+    pub sig: String,
+    pub root_id: i64,
+    pub root_name: String,
+    pub flip: bool,
+    /// set for sprites
+    pub sprite: Option<sprites::Info>,
 }
 
-struct Done {
-    todo: usize,
-    /// (index of the file shown, model, thumbnail colours)
-    result: Result<(usize, model::Model, Vec<&'static str>), String>,
+impl Todo {
+    fn new(key: String, files: Vec<FileInfo>, sprite: Option<sprites::Info>, r: &db::Root, root_name: &str) -> Todo {
+        let sig_src: String = files.iter().map(|f| format!("{}|{}|{};", f.path, f.bytes, f.mtime)).collect();
+        // sprites have no front: the -Z switch must not process them again
+        let flip = r.flip && sprite.is_none();
+        Todo { key, files, sig: format!("{:016x}", fnv(&sig_src)), root_id: r.id, root_name: root_name.into(), flip, sprite }
+    }
+}
+
+/// "3 models", "5 sprites" or "3 models and 5 sprites"; models are named when there are no sprites either.
+fn count(models: usize, sprites: usize) -> String {
+    match (models, sprites) {
+        (m, 0) => format!("{m} models"),
+        (0, s) => format!("{s} sprites"),
+        (m, s) => format!("{m} models and {s} sprites"),
+    }
 }
 
 /// Load a model's files and keep the one that tells the most (see `Model::richness`, then format, then size).
@@ -196,30 +212,54 @@ pub fn run(lib: &Library, o: &Opts, sink: &dyn Fn(Event), cancel: &AtomicBool) -
             sink(Event::Status(format!("Folder not found, skipped: {}", r.path)));
             continue;
         }
-        sink(Event::Status(format!("Looking for models in {}", r.path)));
+        let what = if r.kinds == db::Kinds::Both { "models and sprites" } else { r.kinds.as_str() };
+        sink(Event::Status(format!("Looking for {what} in {}", r.path)));
         let root_name = root.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
         // group files by name: chair.fbx + chair.glb are one model
         let mut groups: BTreeMap<String, Vec<FileInfo>> = BTreeMap::new();
+        let mut images: Vec<FileInfo> = Vec::new();
+        let mut manifests: Vec<PathBuf> = Vec::new();
         let hidden = |e: &walkdir::DirEntry| e.depth() > 0 && e.file_name().to_string_lossy().starts_with('.');
         for e in walkdir::WalkDir::new(&root).into_iter().filter_entry(|e| !hidden(e)).flatten() {
             let p = e.path();
             let ext = model::ext_of(p);
-            if !e.file_type().is_file() || !model::EXTENSIONS.contains(&ext.as_str()) {
+            if !e.file_type().is_file() {
+                continue;
+            }
+            if r.kinds == db::Kinds::Both && e.file_name().eq_ignore_ascii_case(textures::MANIFEST) {
+                manifests.push(p.to_path_buf());
+            }
+            let is_model = r.kinds.models() && model::EXTENSIONS.contains(&ext.as_str());
+            let is_sprite = r.kinds.sprites() && sprites::EXTENSIONS.contains(&ext.as_str());
+            if !is_model && !is_sprite {
                 continue;
             }
             let Ok(md) = e.metadata() else { continue };
             let mtime = md.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64).unwrap_or(0);
             let rel = p.strip_prefix(&root).unwrap_or(p).to_string_lossy().replace('\\', "/");
-            groups.entry(db::model_key(p)).or_default().push(FileInfo { path: p.to_string_lossy().to_string(), rel, ext, bytes: md.len(), mtime });
+            let f = FileInfo { path: p.to_string_lossy().to_string(), rel, ext, bytes: md.len(), mtime };
+            if is_sprite {
+                images.push(f);
+            } else {
+                groups.entry(db::model_key(p)).or_default().push(f);
+            }
         }
-        let files: Vec<Todo> = groups
+        let mut files: Vec<Todo> = groups
             .into_iter()
             .map(|(key, mut files)| {
                 files.sort_by(|a, b| a.path.cmp(&b.path));
-                let sig_src: String = files.iter().map(|f| format!("{}|{}|{};", f.path, f.bytes, f.mtime)).collect();
-                Todo { key, files, sig: format!("{:016x}", fnv(&sig_src)), root_id: r.id, root_name: root_name.clone(), flip: r.flip }
+                Todo::new(key, files, None, r, &root_name)
             })
             .collect();
+        if r.kinds == db::Kinds::Both {
+            // the models' own textures are not sprites
+            let listed = textures::listed(&root, &manifests);
+            images.retain(|f| !listed.contains(&f.path.to_lowercase()));
+        }
+        if !images.is_empty() {
+            let found = sprites::group(images, &sprites::grouped(&conn, r.id)?, &sprites::ungrouped(&conn)?, sprites::size);
+            files.extend(found.into_iter().map(|e| Todo::new(e.key, e.files, Some(e.info), r, &root_name)));
+        }
         if full {
             let present: HashSet<String> = files.iter().map(|f| f.key.clone()).collect();
             let gone = db::remove_missing(&conn, r.id, &present)?;
@@ -231,6 +271,8 @@ pub fn run(lib: &Library, o: &Opts, sink: &dyn Fn(Event), cancel: &AtomicBool) -
             if o.only.as_ref().is_some_and(|s| !f.files.iter().any(|x| x.rel.to_lowercase().contains(&s.to_lowercase()))) {
                 continue;
             }
+            // the texture filter only matters for models
+            let force = if f.sprite.is_some() { o.force } else { force };
             if !force && known.get(&f.key) == Some(&(f.sig.clone(), f.flip)) {
                 up_to_date += 1;
                 continue;
@@ -242,20 +284,27 @@ pub fn run(lib: &Library, o: &Opts, sink: &dyn Fn(Event), cancel: &AtomicBool) -
     if let Some(l) = o.limit {
         todo.truncate(l);
     }
+    let (sprites_todo, todo): (Vec<Todo>, Vec<Todo>) = todo.into_iter().partition(|t| t.sprite.is_some());
     if removed > 0 {
         sink(Event::Changed);
     }
     let extra: usize = todo.iter().map(|t| t.files.len() - 1).sum();
     sink(Event::Status(format!(
-        "{} models to render{}, {up_to_date} up to date",
-        todo.len(),
+        "{} to render{}, {up_to_date} up to date",
+        count(todo.len(), sprites_todo.len()),
         if extra > 0 { format!(" ({extra} extra files in other formats)") } else { String::new() }
     )));
-    let (mut rendered, mut errors) = (0, 0);
-    if !todo.is_empty() {
-        (rendered, errors) = render_all(lib, o, &mut conn, &todo, point, sink, cancel)?;
+    let (mut drawn, mut rendered, mut errors) = (0, 0, 0);
+    if !sprites_todo.is_empty() {
+        (drawn, errors) = sprites::index_all(lib, o, &mut conn, &sprites_todo, sink, cancel)?;
     }
-    let mut summary = format!("√ {rendered} rendered, {up_to_date} up to date");
+    if !todo.is_empty() && !cancel.load(Ordering::Relaxed) {
+        let (n, e) = render_all(lib, o, &mut conn, &todo, point, sink, cancel)?;
+        rendered = n;
+        errors += e;
+    }
+    let what = if drawn > 0 { count(rendered, drawn) } else { rendered.to_string() };
+    let mut summary = format!("√ {what} rendered, {up_to_date} up to date");
     if errors > 0 {
         summary += &format!(", {errors} could not be read");
     }
@@ -263,13 +312,66 @@ pub fn run(lib: &Library, o: &Opts, sink: &dyn Fn(Event), cancel: &AtomicBool) -
         summary += &format!(", {removed} removed");
     }
     if cancel.load(Ordering::Relaxed) {
-        return Ok(format!("Cancelled after {rendered} models"));
+        return Ok(format!("Cancelled after {}", count(rendered, drawn)));
     }
-    if o.ai && ai::installed(lib) {
+    // the AI tagger only looks at models
+    if o.ai && roots.iter().any(|r| r.kinds.models()) && ai::installed(lib) {
         ai::classify(lib, sink, cancel)?;
         summary += ", AI tags updated";
     }
     Ok(summary)
+}
+
+/// Runs `work` for every entry on worker threads and hands the results to `save` here, in transactions of 200.
+/// Returns (finished, failed).
+pub fn run_jobs<R: Send>(
+    conn: &mut rusqlite::Connection,
+    threads: usize,
+    todo: &[Todo],
+    label: &str,
+    work: impl Fn(&Todo) -> Result<R> + Sync,
+    save: impl Fn(&rusqlite::Connection, &Todo, Result<R, String>) -> Result<()>,
+    sink: &dyn Fn(Event),
+    cancel: &AtomicBool,
+) -> Result<(usize, usize)> {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, Result<R, String>)>(16);
+    let total = todo.len();
+    let t0 = Instant::now();
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(threads.max(1)).build()?;
+
+    std::thread::scope(|s| -> Result<(usize, usize)> {
+        let work = &work;
+        s.spawn(move || {
+            pool.install(|| {
+                (0..todo.len()).into_par_iter().for_each_with(tx, |tx, i| {
+                    if cancel.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let _ = tx.send((i, work(&todo[i]).map_err(|e| format!("{e:#}"))));
+                });
+            });
+        });
+
+        let (mut n, mut errors) = (0, 0);
+        let mut batch = conn.transaction()?;
+        for (i, result) in rx {
+            n += 1;
+            errors += result.is_err() as usize;
+            save(&batch, &todo[i], result)?;
+            if n % 25 == 0 || n == total {
+                let rate = n as f32 / t0.elapsed().as_secs_f32().max(0.001);
+                sink(Event::Progress { label: format!("{label} · {rate:.0}/s"), done: n, total });
+            }
+            if n % 200 == 0 {
+                batch.commit()?;
+                batch = conn.transaction()?;
+                sink(Event::Changed);
+            }
+        }
+        batch.commit()?;
+        sink(Event::Changed);
+        Ok((n, errors))
+    })
 }
 
 fn render_all(
@@ -285,107 +387,63 @@ fn render_all(
     let renderer = Renderer::new(THUMB, point)?;
     sink(Event::Status(format!("Rendering on {}", renderer.adapter_name)));
     let thumbs = lib.thumbs();
-    let (tx, rx) = std::sync::mpsc::sync_channel::<Done>(16);
-    let total = todo.len();
-    let t0 = Instant::now();
-    let pool = rayon::ThreadPoolBuilder::new().num_threads(o.threads.max(1)).build()?;
-
-    std::thread::scope(|s| -> Result<(usize, usize)> {
-        let thumbs = &thumbs;
-        let renderer = &renderer;
-        s.spawn(move || {
-            pool.install(|| {
-                (0..todo.len()).into_par_iter().for_each_with(tx, |tx, i| {
-                    if cancel.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    let t = &todo[i];
-                    let result = (|| -> Result<_> {
-                        let (ci, m) = load_best(t, point)?;
-                        let shot = renderer.render(&m, t.flip)?;
-                        let colors = tags::colors(&shot.rgba);
-                        save_thumbs(&shot.rgba, shot.size, &thumbs.join(thumb_name(&t.key)))?;
-                        Ok((ci, m, colors))
-                    })()
-                    .map_err(|e| format!("{e:#}"));
-                    let _ = tx.send(Done { todo: i, result });
-                });
-            });
-        });
-
-        let (mut n, mut errors) = (0, 0);
-        let mut batch = conn.transaction()?;
-        for d in rx {
-            n += 1;
-            let t = &todo[d.todo];
-            let ci = d.result.as_ref().map(|r| r.0).unwrap_or(0);
-            let f = &t.files[ci];
-            let name = Path::new(&f.path).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-            let formats: Vec<String> = t.files.iter().map(|x| x.ext.clone()).collect();
-            let file_list: Vec<(String, u64)> = t.files.iter().map(|x| (x.path.clone(), x.bytes)).collect();
-            match &d.result {
-                Ok((_, m, colors)) => {
-                    let it = m.source_asset.as_ref().and_then(|s| items.get(&s.to_lowercase())).cloned().unwrap_or_default();
-                    let tg = tags::derive(&f.rel, &t.root_name, m, colors, &it, &formats);
-                    let dims = m.bbox_max - m.bbox_min;
-                    let thumb = thumb_name(&t.key);
-                    db::upsert(
-                        &batch,
-                        &db::Record {
-                            key: &t.key,
-                            path: &f.path,
-                            format: &f.ext,
-                            files: &file_list,
-                            sig: &t.sig,
-                            root_id: t.root_id,
-                            rel: &f.rel,
-                            name: &name,
-                            bytes: f.bytes,
-                            mtime: f.mtime,
-                            flip: t.flip,
-                            verts: m.vertex_count,
-                            tris: m.triangle_count,
-                            bones: m.bones,
-                            clips: &m.clips,
-                            rigged: m.rigged,
-                            dims: dims.into(),
-                            thumb: Some(&thumb),
-                            error: None,
-                            source: m.source_asset.as_deref(),
-                            tags: &tg.tags,
-                            text: &tg.text,
-                        },
-                    )?;
-                }
-                Err(e) => {
-                    errors += 1;
-                    sink(Event::Status(format!("Can't read {}: {e}", f.path)));
-                    let tg = tags::derive_error(&f.rel, &t.root_name, &formats);
-                    db::upsert(
-                        &batch,
-                        &db::Record {
-                            key: &t.key, path: &f.path, format: &f.ext, files: &file_list, sig: "", root_id: t.root_id,
-                            rel: &f.rel, name: &name, bytes: f.bytes, mtime: 0, flip: t.flip,
-                            verts: 0, tris: 0, bones: 0, clips: &[], rigged: false, dims: [0.0; 3], thumb: None, error: Some(e),
-                            source: None, tags: &tg, text: "",
-                        },
-                    )?;
-                }
+    // -> (index of the file shown, model, thumbnail colours)
+    let work = |t: &Todo| {
+        let (ci, m) = load_best(t, point)?;
+        let shot = renderer.render(&m, t.flip)?;
+        let colors = tags::colors(&shot.rgba, 200);
+        save_thumbs(&shot.rgba, shot.size, &thumbs.join(thumb_name(&t.key)))?;
+        Ok((ci, m, colors))
+    };
+    let save = |c: &rusqlite::Connection, t: &Todo, result: Result<(usize, model::Model, Vec<&'static str>), String>| {
+        let ci = result.as_ref().map(|r| r.0).unwrap_or(0);
+        let f = &t.files[ci];
+        let name = Path::new(&f.path).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        let formats: Vec<String> = t.files.iter().map(|x| x.ext.clone()).collect();
+        let file_list: Vec<(String, u64)> = t.files.iter().map(|x| (x.path.clone(), x.bytes)).collect();
+        let common = db::Record {
+            key: &t.key,
+            path: &f.path,
+            format: &f.ext,
+            files: &file_list,
+            root_id: t.root_id,
+            rel: &f.rel,
+            name: &name,
+            bytes: f.bytes,
+            flip: t.flip,
+            ..Default::default()
+        };
+        match &result {
+            Ok((_, m, colors)) => {
+                let it = m.source_asset.as_ref().and_then(|s| items.get(&s.to_lowercase())).cloned().unwrap_or_default();
+                let tg = tags::derive(&f.rel, &t.root_name, m, colors, &it, &formats);
+                db::upsert(
+                    c,
+                    &db::Record {
+                        sig: &t.sig,
+                        mtime: f.mtime,
+                        verts: m.vertex_count,
+                        tris: m.triangle_count,
+                        bones: m.bones,
+                        clips: &m.clips,
+                        rigged: m.rigged,
+                        dims: (m.bbox_max - m.bbox_min).into(),
+                        thumb: Some(&thumb_name(&t.key)),
+                        source: m.source_asset.as_deref(),
+                        tags: &tg.tags,
+                        text: &tg.text,
+                        ..common
+                    },
+                )
             }
-            if n % 25 == 0 || n == total {
-                let rate = n as f32 / t0.elapsed().as_secs_f32().max(0.001);
-                sink(Event::Progress { label: format!("Rendering · {rate:.0}/s"), done: n, total });
-            }
-            if n % 200 == 0 {
-                batch.commit()?;
-                batch = conn.transaction()?;
-                sink(Event::Changed);
+            Err(e) => {
+                sink(Event::Status(format!("Can't read {}: {e}", f.path)));
+                let tg = tags::derive_error(&f.rel, &t.root_name, &formats);
+                db::upsert(c, &db::Record { error: Some(e), tags: &tg, ..common })
             }
         }
-        batch.commit()?;
-        sink(Event::Changed);
-        Ok((n, errors))
-    })
+    };
+    run_jobs(conn, o.threads, todo, "Rendering", work, save, sink, cancel)
 }
 
 fn save_thumbs(rgba: &[u8], size: u32, base: &Path) -> Result<()> {

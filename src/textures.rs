@@ -1,7 +1,7 @@
 //! A model's original texture files, listed by whatever exported it.
 //! A `modelshelf-textures.json` in the model's folder or any folder above it holds
 //! `{"base": "<texture folder, relative to the json>", "models": {"<model path without extension>": [[file, role, note], ...]}}`.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -26,6 +26,26 @@ pub struct Texture {
 
 type Lists = HashMap<String, Vec<Texture>>;
 
+fn read(file: &Path) -> Lists {
+    let dir = file.parent().unwrap_or(file);
+    std::fs::read_to_string(file).ok().and_then(|s| parse(&s, dir)).unwrap_or_else(|| {
+        eprintln!("warning: {} is not valid", file.display());
+        Lists::new()
+    })
+}
+
+/// Every texture path (lower case) listed for any model, by the manifests found inside a folder (`inside`)
+/// and those in the folders above it.
+pub fn listed(root: &Path, inside: &[PathBuf]) -> HashSet<String> {
+    let above = root.ancestors().skip(1).map(|d| d.join(MANIFEST)).filter(|f| f.is_file());
+    above
+        .chain(inside.iter().cloned())
+        .flat_map(|f| read(&f).into_values().flatten())
+        // resolves ".." in the listed name
+        .map(|t| std::path::absolute(&t.path).unwrap_or(t.path).to_string_lossy().to_lowercase())
+        .collect()
+}
+
 /// Parsed manifests, read again when the file changes.
 #[derive(Default)]
 pub struct Manifests(HashMap<PathBuf, (Option<SystemTime>, Lists)>);
@@ -38,11 +58,7 @@ impl Manifests {
             let Ok(meta) = std::fs::metadata(&file) else { continue };
             let mtime = meta.modified().ok();
             if self.0.get(&file).is_none_or(|(t, _)| *t != mtime) {
-                let lists = std::fs::read_to_string(&file).ok().and_then(|s| parse(&s, dir)).unwrap_or_else(|| {
-                    eprintln!("warning: {} is not valid", file.display());
-                    Lists::new()
-                });
-                self.0.insert(file.clone(), (mtime, lists));
+                self.0.insert(file.clone(), (mtime, read(&file)));
             }
             let key = model.strip_prefix(dir).map(|r| key(&r.with_extension("").to_string_lossy())).unwrap_or_default();
             if let Some(v) = self.0[&file].1.get(&key) {
@@ -103,6 +119,10 @@ mod tests {
         let names: Vec<_> = t.iter().map(|t| (t.path.file_name().unwrap().to_string_lossy().to_string(), ROLES[t.role].0)).collect();
         assert_eq!(names, [("a.png".to_string(), "used"), ("a_red.png".to_string(), "swap")]);
         assert!(m.textures(&root.join("models/props/table.glb")).is_empty());
+        // the same list from inside and from above
+        let tex = dunce::canonicalize(root.join("tex")).unwrap().join("a_red.png").to_string_lossy().to_lowercase();
+        assert!(listed(&root, &[root.join("models").join(MANIFEST)]).contains(&tex));
+        assert!(listed(&root.join("models/props"), &[]).contains(&tex));
         std::fs::remove_dir_all(&root).unwrap();
     }
 }
