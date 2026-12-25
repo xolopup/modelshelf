@@ -89,7 +89,7 @@ struct Timing {
 }
 
 /// Steps that show the same frame are one.
-fn merge(all: Vec<Step>) -> Vec<Step> {
+pub fn merge(all: Vec<Step>) -> Vec<Step> {
     let mut out: Vec<Step> = Vec::new();
     for s in all {
         match out.last_mut().filter(|l| l.frame == s.frame) {
@@ -594,8 +594,8 @@ pub fn build(s: &Sprite, cancel: &AtomicBool) -> Result<Option<Built>> {
     Ok(Some(Built { bytes, title, frames: cells.len(), cells: n, grid: sheet.grid, sheet: sheet.size, fps, original: sheet.original, note }))
 }
 
-/// A name that Windows takes, with the ending.
-pub fn file_name(title: &str) -> String {
+/// A name that Windows takes, with this ending.
+pub fn file_name(title: &str, ending: &str) -> String {
     let safe: String = title.chars().map(|c| if c.is_control() || r#"<>:"/\|?*"#.contains(c) { '_' } else { c }).take(100).collect();
     let mut safe = safe.trim().trim_end_matches(['.', ' ']).to_string();
     let device = safe.split('.').next().unwrap_or_default().trim_end().to_uppercase();
@@ -606,7 +606,7 @@ pub fn file_name(title: &str) -> String {
     if safe.is_empty() {
         safe.push_str("sprite");
     }
-    safe + ".resonitepackage"
+    safe + "." + ending
 }
 
 #[cfg(test)]
@@ -1039,7 +1039,7 @@ mod tests {
 
     #[test]
     fn safe_names() {
-        let f = |s: &str| file_name(s).strip_suffix(".resonitepackage").unwrap().to_string();
+        let f = |s: &str| file_name(s, "gif").strip_suffix(".gif").unwrap().to_string();
         assert_eq!(f("Campfire_Cozy"), "Campfire_Cozy");
         assert_eq!(f("hero - run/left: \"a\"?\n"), "hero - run_left_ _a___");
         assert_eq!((f(" a. . "), f("..."), f(""), f("***")), ("a".into(), "sprite".into(), "sprite".into(), "___".into()));

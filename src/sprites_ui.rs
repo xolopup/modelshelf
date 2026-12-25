@@ -4,7 +4,7 @@
 use crate::anim::{self, Anim, Fix, Source};
 use crate::gui::{self, Action, Load, ThumbCache};
 use crate::index::Library;
-use crate::packer::{self, For, Packer, Taken};
+use crate::packer::{self, For, Kind, Packer};
 use crate::player::{Player, Sheet, SheetTask};
 use crate::resonite::Sprite;
 use crate::{db, sprites, theme, widgets};
@@ -750,18 +750,13 @@ pub fn frames(ui: &mut Ui, cache: &mut ThumbCache, thumbs: &Path, d: &db::Detail
     event
 }
 
-// ---------------------------------------------------------------- Resonite
+// ---------------------------------------------------------------- dragging out
 
-/// How long the pointer has to rest on a tile before its package is made, in seconds.
+/// How long the pointer has to rest on a tile before its files are made, in seconds.
 const REST: f64 = 0.3;
-/// A drag waits this long for a package that is not finished.
-const PATIENCE: Duration = Duration::from_millis(300);
 
-/// Dragging sprites out as Resonite packages: the choice, and what is made ahead.
+/// Dragging sprites out, as Resonite packages or GIFs: what is made ahead.
 pub struct DragAs {
-    resonite: bool,
-    /// remembers the choice
-    file: PathBuf,
     packer: Packer,
     /// the tile under the pointer, and since when
     hover: Option<(i64, f64)>,
@@ -771,32 +766,8 @@ pub struct DragAs {
 }
 
 impl DragAs {
-    pub fn new(lib: &Library) -> DragAs {
-        let file = lib.dir.join("drag-as.txt");
-        let resonite = std::fs::read_to_string(&file).is_ok_and(|s| s.trim() == "resonite");
-        DragAs { resonite, file, packer: Packer::new(packer::temp_dir()), hover: None, tile: None, details: None }
-    }
-
-    /// Sprites are dragged out as packages.
-    pub fn resonite(&self) -> bool {
-        self.resonite
-    }
-
-    /// `drag as: files / Resonite`. Returns why the choice couldn't be remembered.
-    pub fn choice(&mut self, ui: &mut Ui) -> Result<()> {
-        ui.label(egui::RichText::new("drag as:").color(widgets::pal(ui).muted));
-        let mut new = None;
-        for (resonite, label, tip) in [
-            (false, "files", "Dragging a sprite out gives its image files."),
-            (true, "Resonite", "Dragging a sprite out gives a Resonite package: drop it in Resonite and it is there as an object, playing. No mod is needed. Models are always dragged as files."),
-        ] {
-            if widgets::chip(ui, self.resonite == resonite, false, label, "").on_hover_text(tip).clicked() && self.resonite != resonite {
-                new = Some(resonite);
-            }
-        }
-        let Some(resonite) = new else { return Ok(()) };
-        self.resonite = resonite;
-        Ok(std::fs::write(&self.file, if resonite { "resonite" } else { "files" })?)
+    pub fn new() -> DragAs {
+        DragAs { packer: Packer::new(packer::temp_dir()), hover: None, tile: None, details: None }
     }
 
     /// Entries may have changed: look at them again.
@@ -805,9 +776,9 @@ impl DragAs {
         self.details = None;
     }
 
-    /// Call for the tile under the pointer: makes its package once the pointer rests on it or presses it.
+    /// Call for the tile under the pointer: makes its files once the pointer rests on it or presses it.
     pub fn over(&mut self, ctx: &egui::Context, c: &rusqlite::Connection, h: &db::Hit, pressed: bool) {
-        if !self.resonite || h.kind != db::Kind::Sprite {
+        if h.kind != db::Kind::Sprite {
             return;
         }
         let now = ctx.input(|i| i.time);
@@ -834,52 +805,46 @@ impl DragAs {
             self.details = Some(what);
             self.packer.prepare(For::Details, Sprite::of(d, clip), wake(ui.ctx()));
         }
-        let tip = "Drag this into Resonite to get the sprite as an object, playing the clip that is chosen above. No mod is needed.";
-        widgets::section(ui, "Resonite", Some(tip), |ui| {
-            let (mut note, mut below) = ("preparing…".to_string(), None);
-            match self.packer.look(For::Details) {
-                Some(Ok(b)) => {
-                    let speed = b.fps.map(|f| format!("{} frames · {} fps · ", b.frames, (f * 100.0).round() / 100.0));
-                    note = speed.unwrap_or_default() + &gui::fmt_size(b.bytes.len() as i64);
-                    below = b.note.clone().map(|n| (n, widgets::pal(ui).muted));
-                }
-                Some(Err(e)) => {
-                    note = String::new();
-                    below = Some((format!("Can't be made: {e}"), widgets::pal(ui).error));
-                }
-                None => {}
-            }
-            let r = widgets::image_row(ui, None, "Resonite package", &note);
+        let moves = d.anim.as_ref().is_some_and(|a| a.len() > 1);
+        let (label, tip) = if moves {
+            ("Resonite package or GIF", "Drag this out to get the clip that is chosen above. Resonite gets a package: the sprite is there as an object, playing, and no mod is needed. Every other app gets a GIF.")
+        } else {
+            ("Resonite package or image", "Drag this out. Resonite gets a package: the sprite is there as an object, and no mod is needed. Every other app gets the image file.")
+        };
+        widgets::section(ui, "Drag out", Some(tip), |ui| {
+            let made = [Kind::Resonite, Kind::Gif].map(|k| self.packer.look(For::Details, k));
+            let note = match &made {
+                [Some(Ok(m)), Some(_)] => m.speed.map_or(String::new(), |(n, f)| format!("{n} frames · {} fps", (f * 100.0).round() / 100.0)),
+                [Some(_), Some(_)] => String::new(),
+                _ => "preparing…".into(),
+            };
+            let r = widgets::image_row(ui, None, label, &note);
             if let Some(t) = pic {
                 paint(ui, Rect::from_min_size(r.rect.min + Vec2::splat(2.0), Vec2::splat(widgets::PREVIEW)), t);
             }
             let r = r.on_hover_text(tip);
-            if let Some((text, color)) = below {
+            for (name, m) in ["Resonite", if moves { "GIF" } else { "Image" }].iter().zip(&made) {
+                let (text, color) = match m {
+                    Some(Ok(m)) => match &m.note {
+                        Some(n) => (format!("{name}: {n}"), widgets::pal(ui).muted),
+                        None => continue,
+                    },
+                    Some(Err(e)) => (format!("{name}: can't be made: {e}"), widgets::pal(ui).error),
+                    None => continue,
+                };
                 ui.add(egui::Label::new(egui::RichText::new(text).color(color)).wrap());
             }
             r.drag_started_by(egui::PointerButton::Primary)
         })
     }
 
-    /// The package of a sprite as a file to drag now. Err: what to say instead.
-    pub fn take(&mut self, ctx: &egui::Context, s: Sprite) -> Result<(PathBuf, Option<String>), String> {
-        match self.packer.take(s, PATIENCE, wake(ctx)) {
-            Taken::Ready(path, b) => Ok((path, b.note.clone())),
-            Taken::Later => Err("preparing for Resonite, drag again".into()),
-            Taken::Failed(e) => Err(format!("error: no Resonite package: {e}")),
-        }
-    }
-
-    /// For the status line, once: a package that was not ready for its drag is now.
-    pub fn poll(&mut self) -> Option<String> {
-        Some(match self.packer.late()? {
-            Ok(name) => format!("√ {name} is ready for Resonite, drag it again"),
-            Err(e) => format!("error: no Resonite package: {e}"),
-        })
+    /// The files of a sprite to drag now.
+    pub fn files(&mut self, ctx: &egui::Context, s: Sprite) -> packer::Files {
+        self.packer.prepare(For::Drag, s, wake(ctx))
     }
 }
 
-fn wake(ctx: &egui::Context) -> impl FnOnce() + Send + 'static {
+fn wake(ctx: &egui::Context) -> impl Fn() + Clone + Send + 'static {
     let ctx = ctx.clone();
     move || ctx.request_repaint()
 }

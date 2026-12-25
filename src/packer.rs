@@ -1,23 +1,30 @@
-//! Makes Resonite packages ahead of time on worker threads, so that a drag starts at once, keeps the last ones in
-//! memory, and writes a package to a temporary file when it is dragged out.
-use crate::resonite::{self, Built, Sprite};
+//! Makes the files that sprites are dragged out as ahead of time on worker threads: a Resonite package, and a GIF for
+//! every other app. Keeps the last ones in memory, and writes one to a temporary file when an app takes it.
+use crate::gifs;
+use crate::resonite::{self, Sprite};
 use anyhow::Result;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, SystemTime};
 
-/// Finished packages kept in memory, in bytes.
+/// Finished files kept in memory, in bytes.
 const MEMORY: usize = 64 << 20;
 /// Temporary files are deleted after this time: the app they were dropped on may read them late.
 const KEEP: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// Who wants a package. Each wants one at a time.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Kind {
+    Resonite,
+    /// or the image itself, if it doesn't move
+    Gif,
+}
+
+/// Who wants the files of a sprite. Each wants one sprite at a time.
 #[derive(Clone, Copy)]
 pub enum For {
     Tile,
     Details,
-    /// was not ready in time for its drag
     Drag,
 }
 
@@ -33,51 +40,90 @@ impl Key {
     }
 }
 
-type Outcome = Result<Arc<Built>, String>;
+/// A finished file.
+pub struct Made {
+    /// it is this file, unchanged
+    pub original: Option<PathBuf>,
+    pub bytes: Vec<u8>,
+    /// its file name
+    pub name: String,
+    /// different frames and frames a second, if a package plays
+    pub speed: Option<(usize, f64)>,
+    /// for the user: what is not as in the sprite
+    pub note: Option<String>,
+}
 
-enum State {
-    Building(mpsc::Receiver<Outcome>, Arc<AtomicBool>),
-    Done(Outcome),
+/// None if `cancel` was set.
+fn make(kind: Kind, s: &Sprite, cancel: &AtomicBool) -> Result<Option<Made>> {
+    Ok(match kind {
+        Kind::Resonite => resonite::build(s, cancel)?.map(|b| Made {
+            original: None,
+            name: resonite::file_name(&b.title, "resonitepackage"),
+            speed: b.fps.map(|f| (b.frames, f)),
+            bytes: b.bytes,
+            note: b.note,
+        }),
+        Kind::Gif => gifs::build(s, cancel)?.map(|b| Made {
+            original: b.original,
+            bytes: b.bytes,
+            name: resonite::file_name(&s.title(), "gif"),
+            speed: None,
+            note: b.note,
+        }),
+    })
+}
+
+type Outcome = Result<Arc<Made>, String>;
+
+/// One file being made.
+#[derive(Default)]
+struct Job {
+    cancel: AtomicBool,
+    outcome: Mutex<Option<Outcome>>,
+    done: Condvar,
+}
+
+impl Job {
+    fn finish(&self, r: Outcome) {
+        *self.outcome.lock().unwrap() = Some(r);
+        self.done.notify_all();
+    }
+
+    /// The result, waiting for it at most this long.
+    fn wait(&self, wait: Duration) -> Option<Outcome> {
+        let o = self.outcome.lock().unwrap();
+        self.done.wait_timeout_while(o, wait, |o| o.is_none()).unwrap().0.clone()
+    }
 }
 
 struct Entry {
+    kind: Kind,
     key: Key,
-    state: State,
+    job: Arc<Job>,
 }
 
 impl Drop for Entry {
     fn drop(&mut self) {
-        if let State::Building(_, cancel) = &self.state {
-            cancel.store(true, Ordering::Relaxed);
-        }
+        self.job.cancel.store(true, Ordering::Relaxed);
     }
 }
 
-impl Entry {
-    /// Takes in the result, waiting for it at most this long.
-    fn done(&mut self, wait: Duration) -> Option<&Outcome> {
-        if let State::Building(rx, _) = &self.state {
-            let r = match rx.recv_timeout(wait) {
-                Ok(r) => r,
-                Err(mpsc::RecvTimeoutError::Timeout) => return None,
-                Err(_) => Err("building it stopped".into()),
-            };
-            self.state = State::Done(r);
-        }
-        if let State::Done(r) = &self.state { Some(r) } else { None }
-    }
-
-    fn bytes(&self) -> usize {
-        if let State::Done(Ok(b)) = &self.state { b.bytes.len() } else { 0 }
-    }
+/// The files of a sprite that is being dragged.
+pub struct Files {
+    dir: PathBuf,
+    jobs: [Arc<Job>; 2],
 }
 
-/// What came of asking for a file.
-pub enum Taken {
-    Ready(PathBuf, Arc<Built>),
-    /// still being built
-    Later,
-    Failed(String),
+impl Files {
+    /// The file and its note, waiting for it at most this long.
+    pub fn get(&self, kind: Kind, wait: Duration) -> Result<(PathBuf, Option<String>), String> {
+        let made = self.jobs[kind as usize].wait(wait).ok_or("it is still being made, drag it again")??;
+        let path = match &made.original {
+            Some(p) => p.clone(),
+            None => write(&self.dir, &made).map_err(|e| format!("{e:#}"))?,
+        };
+        Ok((path, made.note.clone()))
+    }
 }
 
 pub struct Packer {
@@ -100,86 +146,65 @@ impl Packer {
         Packer { dir, entries: vec![], wanted: [None, None, None] }
     }
 
-    /// Build this in the background unless it is there already. `wake` is called when it is done.
-    pub fn prepare(&mut self, who: For, s: Sprite, wake: impl FnOnce() + Send + 'static) {
-        self.start(who, Key::new(s), wake);
+    /// Make the files of this in the background unless they are there already. `wake` is called when one is done.
+    pub fn prepare(&mut self, who: For, s: Sprite, wake: impl Fn() + Clone + Send + 'static) -> Files {
+        let key = Key::new(s);
+        let jobs = [Kind::Resonite, Kind::Gif].map(|k| self.start(k, &key, wake.clone()));
+        self.wanted[who as usize] = Some(key);
+        self.tidy();
+        Files { dir: self.dir.clone(), jobs }
     }
 
-    fn start(&mut self, who: For, key: Key, wake: impl FnOnce() + Send + 'static) {
+    fn start(&mut self, kind: Kind, key: &Key, wake: impl Fn() + Send + 'static) -> Arc<Job> {
         // what failed gets another try
-        let there = |e: &Entry| e.key == key && !matches!(e.state, State::Done(Err(_)));
+        let there = |e: &Entry| e.kind == kind && e.key == *key && !matches!(e.job.wait(Duration::ZERO), Some(Err(_)));
         let entry = match self.entries.iter().position(there) {
             Some(i) => self.entries.remove(i),
             None => {
-                let (tx, rx) = mpsc::channel();
-                let cancel = Arc::new(AtomicBool::new(false));
-                let (stop, s) = (cancel.clone(), key.0.clone());
+                let job = Arc::new(Job::default());
+                let (j, s) = (job.clone(), key.0.clone());
                 std::thread::spawn(move || {
-                    // a file that breaks a decoder closes the channel, which tells
-                    let r = std::panic::catch_unwind(|| resonite::build(&s, &stop).map_err(|e| format!("{e:#}")).transpose());
-                    if let Ok(Some(r)) = r {
-                        let _ = tx.send(r.map(Arc::new));
-                    }
-                    drop(tx);
+                    // a broken file can make a decoder panic
+                    let r = std::panic::catch_unwind(|| make(kind, &s, &j.cancel).map_err(|e| format!("{e:#}")).transpose());
+                    j.finish(r.ok().flatten().unwrap_or_else(|| Err("making it stopped".into())).map(Arc::new));
                     wake();
                 });
-                Entry { key: key.clone(), state: State::Building(rx, cancel) }
+                Entry { kind, key: key.clone(), job }
             }
         };
+        let job = entry.job.clone();
         self.entries.push(entry);
-        self.wanted[who as usize] = Some(key);
-        self.tidy();
+        job
     }
 
-    /// Stops what nobody waits for any more, and forgets the oldest packages.
+    /// Stops what nobody waits for any more, and forgets the oldest files.
     fn tidy(&mut self) {
         let mut free = MEMORY;
         let mut keep: Vec<bool> = self.entries.iter().rev().map(|e| {
             let wanted = self.wanted.iter().flatten().any(|k| *k == e.key);
-            let fits = matches!(e.state, State::Done(Ok(_))) && e.bytes() <= free;
-            free = free.saturating_sub(e.bytes());
+            let bytes = e.job.wait(Duration::ZERO).and_then(|r| r.ok()).map(|m| m.bytes.len());
+            let fits = bytes.is_some_and(|b| b <= free);
+            free = free.saturating_sub(bytes.unwrap_or(0));
             wanted || fits
         }).collect();
         self.entries.retain(|_| keep.pop().unwrap_or(false));
     }
 
-    fn find(&mut self, who: For) -> Option<&mut Entry> {
+    /// The finished file, or None while it is being made.
+    pub fn look(&self, who: For, kind: Kind) -> Option<Outcome> {
         let key = self.wanted[who as usize].as_ref()?;
-        self.entries.iter_mut().find(|e| e.key == *key)
-    }
-
-    /// The finished package, or None while it is being built.
-    pub fn look(&mut self, who: For) -> Option<&Outcome> {
-        self.find(who)?.done(Duration::ZERO)
-    }
-
-    /// The package as a file, to be dragged now: waits for it at most this long.
-    pub fn take(&mut self, s: Sprite, wait: Duration, wake: impl FnOnce() + Send + 'static) -> Taken {
-        self.start(For::Drag, Key::new(s), wake);
-        let Some(done) = self.find(For::Drag).and_then(|e| e.done(wait)).cloned() else { return Taken::Later };
-        self.wanted[For::Drag as usize] = None;
-        match done.and_then(|b| Ok((write(&self.dir, &b).map_err(|e| format!("{e:#}"))?, b))) {
-            Ok((path, b)) => Taken::Ready(path, b),
-            Err(e) => Taken::Failed(e),
-        }
-    }
-
-    /// Once when a package is done that came too late for its drag: its name.
-    pub fn late(&mut self) -> Option<Result<String, String>> {
-        let done = self.look(For::Drag)?.clone();
-        self.wanted[For::Drag as usize] = None;
-        Some(done.map(|b| b.title.clone()))
+        self.entries.iter().find(|e| e.kind == kind && e.key == *key)?.job.wait(Duration::ZERO)
     }
 }
 
-/// Writes a package into a new folder, so that the file has exactly its name.
-fn write(dir: &Path, b: &Built) -> Result<PathBuf> {
+/// Writes a file into a new folder, so that it has exactly its name.
+fn write(dir: &Path, m: &Made) -> Result<PathBuf> {
     static COUNT: AtomicU32 = AtomicU32::new(0);
     let ms = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_millis());
     let sub = dir.join(format!("{ms}-{}-{}", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed)));
     std::fs::create_dir_all(&sub)?;
-    let path = sub.join(resonite::file_name(&b.title));
-    std::fs::write(&path, &b.bytes)?;
+    let path = sub.join(&m.name);
+    std::fs::write(&path, &m.bytes)?;
     Ok(path)
 }
 
@@ -219,47 +244,34 @@ mod tests {
         let d = dir("cache");
         let s = sheet(&d.join("a.png"), 4);
         let mut p = Packer::new(d.join("resonite"));
-        let mut get = |s: &Sprite| match p.take(s.clone(), LONG, || {}) {
-            Taken::Ready(path, b) => (path, b),
-            Taken::Later => panic!("late"),
-            Taken::Failed(e) => panic!("{e}"),
+        let mut get = |s: &Sprite, kind| {
+            let (path, _) = p.prepare(For::Drag, s.clone(), || {}).get(kind, LONG)?;
+            Ok::<_, String>((path, p.look(For::Drag, kind).unwrap().unwrap()))
         };
-        let (path, first) = get(&s);
+        let (path, first) = get(&s, Kind::Resonite).unwrap();
         assert_eq!(path.file_name().unwrap(), "hero_ run.resonitepackage");
         assert_eq!(std::fs::read(&path).unwrap(), first.bytes);
-        let (again, b) = get(&s);
+        let (again, b) = get(&s, Kind::Resonite).unwrap();
         assert!(Arc::ptr_eq(&first, &b) && again != path && path.is_file());
+        let (path, _) = get(&s, Kind::Gif).unwrap();
+        assert_eq!(path.file_name().unwrap(), "hero_ run.gif");
+        assert!(std::fs::read(&path).unwrap().starts_with(b"GIF89a"));
         // a correction
-        let fix = Stored { fix: Fix { cols: Some(2), rows: Some(1), ..Default::default() }, px: (32, 8) };
-        let fixed = Sprite { anim: Some(fix.apply(s.anim.as_ref().unwrap(), (32, 8), None)), ..s.clone() };
-        assert_eq!((get(&fixed).1.cells, first.cells), (2, 4));
         let slow = Fix { fps: Some(5.0), ..Default::default() };
         let slow = Stored { fix: slow, px: (32, 8) }.apply(s.anim.as_ref().unwrap(), (32, 8), None);
-        assert_eq!(get(&Sprite { anim: Some(slow), ..s.clone() }).1.fps, Some(5.0));
+        let slow = get(&Sprite { anim: Some(slow), ..s.clone() }, Kind::Resonite).unwrap().1;
+        assert_eq!((first.speed, slow.speed), (Some((4, 10.0)), Some((4, 5.0))));
         // the file
         let s = sheet(&d.join("a.png"), 6);
-        assert_eq!(get(&s).1.cells, 6);
+        assert_eq!(get(&s, Kind::Resonite).unwrap().1.speed, Some((6, 10.0)));
         // one that failed is tried again
         std::fs::remove_file(&s.files[0]).unwrap();
-        assert!(matches!(p.take(s.clone(), LONG, || {}), Taken::Failed(_)));
+        assert!(get(&s, Kind::Resonite).is_err() && get(&s, Kind::Gif).is_err());
         sheet(&s.files[0], 6);
-        assert!(matches!(p.take(s, LONG, || {}), Taken::Ready(..)));
-        std::fs::remove_dir_all(&d).unwrap();
-    }
-
-    #[test]
-    fn late_ones_are_finished() {
-        let d = dir("late");
-        let s = sheet(&d.join("a.png"), 4);
-        let mut p = Packer::new(d.join("resonite"));
-        assert!(p.late().is_none());
-        let (tx, rx) = mpsc::channel();
-        assert!(matches!(p.take(s.clone(), Duration::ZERO, move || tx.send(()).unwrap()), Taken::Later));
-        // something else being hovered doesn't stop it
-        p.prepare(For::Tile, Sprite { name: "other".into(), ..s.clone() }, || {});
-        rx.recv().unwrap();
-        assert_eq!((p.late(), p.late()), (Some(Ok("hero: run".into())), None));
-        assert!(matches!(p.take(s, Duration::ZERO, || {}), Taken::Ready(..)));
+        assert!(get(&s, Kind::Resonite).is_ok() && get(&s, Kind::Gif).is_ok());
+        // a still is its own file
+        let still = Sprite { anim: None, ..s };
+        assert_eq!(get(&still, Kind::Gif).unwrap().0, still.files[0]);
         std::fs::remove_dir_all(&d).unwrap();
     }
 
@@ -270,14 +282,18 @@ mod tests {
         let named = |n: &str| Sprite { name: n.into(), ..s.clone() };
         let mut p = Packer::new(d.join("resonite"));
         // two that are never finished
-        let (_tx, rx) = mpsc::channel();
-        let cancel = Arc::new(AtomicBool::new(false));
-        p.entries.push(Entry { key: Key::new(named("a")), state: State::Building(rx, cancel.clone()) });
-        p.prepare(For::Tile, named("a"), || {});
+        let jobs = [Kind::Resonite, Kind::Gif].map(|kind| {
+            let job = Arc::new(Job::default());
+            p.entries.push(Entry { kind, key: Key::new(named("a")), job: job.clone() });
+            job
+        });
+        let stopped = || jobs.iter().filter(|j| j.cancel.load(Ordering::Relaxed)).count();
+        let files = p.prepare(For::Tile, named("a"), || {});
+        assert!(files.get(Kind::Gif, Duration::ZERO).is_err());
         p.prepare(For::Details, named("b"), || {});
-        assert!(!cancel.load(Ordering::Relaxed) && p.entries.len() == 2 && p.look(For::Tile).is_none());
+        assert!(stopped() == 0 && p.entries.len() == 4 && p.look(For::Tile, Kind::Gif).is_none());
         p.prepare(For::Tile, named("b"), || {});
-        assert!(cancel.load(Ordering::Relaxed) && p.entries.len() == 1);
+        assert!(stopped() == 2 && p.entries.len() == 2);
         std::fs::remove_dir_all(&d).unwrap();
     }
 

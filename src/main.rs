@@ -1,7 +1,9 @@
 mod ai;
 mod anim;
 mod db;
+mod dragout;
 mod facts;
+mod gifs;
 mod gui;
 mod index;
 mod items;
@@ -51,6 +53,8 @@ const USAGE: &str = "modelshelf - thumbnails, tags and search for folders of 3D 
   modelshelf resonite FILE [--clip NAME] [--out PATH]
                                    write an indexed sprite as a .resonitepackage to drop into Resonite
                                    (default: all its clips, into the current folder)
+  modelshelf gif FILE [--clip NAME] [--out PATH]
+                                   the same as a .gif (a sprite that doesn't move: its image)
   modelshelf textures MODEL          list a model's original texture files (see README)
 
   --library DIR                    where the index lives (default: MODELSHELF_HOME, else %LOCALAPPDATA%\\modelshelf)
@@ -114,10 +118,10 @@ fn find_sprite(c: &rusqlite::Connection, file: &str) -> Result<db::Detail> {
     }
 }
 
-/// Writes a sprite's Resonite package.
-fn package(lib: &Library, file: &str, clip: Option<String>, out: Option<PathBuf>) -> Result<()> {
+/// Writes a sprite's Resonite package or GIF.
+fn package(lib: &Library, gif: bool, file: &str, clip: Option<String>, out: Option<PathBuf>) -> Result<()> {
     if file.is_empty() {
-        bail!("which file? modelshelf resonite <file>");
+        bail!("which file? modelshelf {} <file>", if gif { "gif" } else { "resonite" });
     }
     let d = find_sprite(&lib.open()?, file)?;
     let clip = match clip {
@@ -130,16 +134,34 @@ fn package(lib: &Library, file: &str, clip: Option<String>, out: Option<PathBuf>
         }
         None => None,
     };
-    let start = std::time::Instant::now();
-    let Some(b) = resonite::build(&resonite::Sprite::of(&d, clip), &AtomicBool::new(false))? else { return Ok(()) };
-    let time = start.elapsed();
-    let name = resonite::file_name(&b.title);
-    let out = match out {
-        Some(p) if p.is_dir() => p.join(name),
-        Some(p) => p,
-        None => name.into(),
+    let s = resonite::Sprite::of(&d, clip);
+    let write = |name: String, bytes: &[u8]| -> Result<PathBuf> {
+        let out = match out {
+            Some(p) if p.is_dir() => p.join(name),
+            Some(p) => p,
+            None => name.into(),
+        };
+        std::fs::write(&out, bytes).map_err(|e| anyhow::anyhow!("{}: {e}", out.display()))?;
+        Ok(out)
     };
-    std::fs::write(&out, &b.bytes).map_err(|e| anyhow::anyhow!("{}: {e}", out.display()))?;
+    let start = std::time::Instant::now();
+    if gif {
+        let Some(b) = gifs::build(&s, &AtomicBool::new(false))? else { return Ok(()) };
+        let time = start.elapsed();
+        if let Some(p) = b.original {
+            println!("{} needs no GIF, use {}", d.name, p.display());
+            return Ok(());
+        }
+        println!("{}  {}", s.title(), write(resonite::file_name(&s.title(), "gif"), &b.bytes)?.display());
+        println!("built in    {} ms, {} bytes", time.as_millis(), b.bytes.len());
+        if let Some(n) = &b.note {
+            println!("note        {n}");
+        }
+        return Ok(());
+    }
+    let Some(b) = resonite::build(&s, &AtomicBool::new(false))? else { return Ok(()) };
+    let time = start.elapsed();
+    let out = write(resonite::file_name(&b.title, "resonitepackage"), &b.bytes)?;
     println!("{}  {}", b.title, out.display());
     println!("frames      {}, in {} cell(s)", b.frames, b.cells);
     let (image, (cols, rows)) = (if b.original { "the original file" } else { "packed again" }, b.grid);
@@ -341,7 +363,7 @@ fn main() -> Result<()> {
             eprintln!("{} matches", hits.len());
             Ok(())
         }
-        "resonite" => package(&lib, &rest.join(" "), clip, out),
+        "resonite" | "gif" => package(&lib, cmd == "gif", &rest.join(" "), clip, out),
         "frames" => frames(&lib, &rest.join(" "), fix, reset),
         "textures" => {
             let model = std::path::absolute(rest.join(" "))?;
