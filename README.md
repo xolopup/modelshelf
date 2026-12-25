@@ -75,7 +75,7 @@ Windows only. Built with Rust, wgpu and egui.
 - The details panel shows size, triangle count, bones, tags and animation names; for sprites the pixel size, frames and speed, and where those come from.
 - Keys: ↑/↓ scroll a row, PgUp/PgDn a page, Home/End jump to the top or bottom.
 - Middle-mouse autoscroll works like in a browser.
-- The look is a terminal-style UI (the Avipack TUI design system): one monospace font, 1px line boxes, square corners and purple for what is selected. Light or dark follows Windows.
+- The look is a terminal-style UI (the Avipack TUI design system): one monospace font, 1px line boxes, square corners and purple for what is selected. The top row is also the title bar: drag an empty part of it to move the window, double-click it to fill the screen. Light or dark follows Windows.
 
 ## Install
 
@@ -299,5 +299,6 @@ An exporter can tell modelshelf which image files belong to which model. Put a `
 | `src/playall.rs` | playing all sprites in view at once |
 | `src/resonite.rs` | building a `.resonitepackage` from a sprite: timing, the sheet, the object, the file |
 | `src/packer.rs` | making packages ahead of time on threads, temporary files |
+| `src/window.rs` | the window's own title bar, buttons and edges |
 | `src/theme.rs`, `src/widgets.rs` | Avipack TUI palettes, style and controls |
 | `classify/` | the AI tagger script and default word list (built into the exe) |

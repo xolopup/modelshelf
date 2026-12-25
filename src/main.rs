@@ -20,6 +20,7 @@ mod textures;
 mod theme;
 mod touch;
 mod widgets;
+mod window;
 
 use anyhow::{bail, Result};
 use index::{Event, Library, Opts};

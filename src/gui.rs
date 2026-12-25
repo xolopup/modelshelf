@@ -3,7 +3,7 @@ use crate::index::{Event, Library};
 use crate::resonite::Sprite;
 use crate::packer::Kind;
 use crate::theme::{self, Palette};
-use crate::{ai, db, dragout, index, playall, player, sprites, sprites_ui, textures, touch, widgets};
+use crate::{ai, db, dragout, index, playall, player, sprites, sprites_ui, textures, touch, widgets, window};
 use std::sync::atomic::{AtomicBool, Ordering};
 use anyhow::Result;
 use eframe::egui;
@@ -23,7 +23,7 @@ numbers: clips>10 verts<5000 tris>1e5 bones>0 height>2 width<1 mb>50";
 pub fn run(lib: Library) -> Result<()> {
     let conn = lib.open()?;
     let opts = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([1500.0, 950.0]).with_title("modelshelf"),
+        viewport: window::builder(),
         ..Default::default()
     };
     eframe::run_native(
@@ -988,6 +988,8 @@ impl eframe::App for App {
         let pad = |x: i8, y: i8| egui::Frame::NONE.fill(p.bg).inner_margin(egui::Margin::symmetric(x, y));
 
         egui::Panel::top("search").frame(pad(12, 8)).show(ui, |ui| {
+            let row = ui.max_rect();
+            window::top_bar(ui, egui::Rect::from_min_size(row.min - egui::vec2(12.0, 8.0), egui::vec2(row.width() + 24.0, window::BAR)));
             // dropdown keys, taken before the text box sees them (Tab would move focus)
             let open = self.search_focused && !self.sugg.is_empty() && self.sugg_closed.as_deref() != Some(&self.query);
             let mut take: Option<Sugg> = None;
@@ -1009,13 +1011,12 @@ impl eframe::App for App {
                 });
             }
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("modelshelf").font(theme::heading()).color(p.text).strong());
                 let fl = if self.show_folders { "Hide folders" } else { "Folders" };
                 if widgets::ghost(ui, fl).on_hover_text("Folders, AI tags and where the library is").clicked() {
                     self.show_folders = !self.show_folders;
                 }
                 ui.add_space(8.0);
-                let w = (ui.available_width() - if self.has_sprites { 620.0 } else { 290.0 }).max(200.0);
+                let w = (ui.available_width() - window::BUTTONS - if self.has_sprites { 440.0 } else { 340.0 }).max(200.0);
                 let r = widgets::field(ui, &mut self.query, "search  chair wood  ai:furniture -cutout  tris<5000", w);
                 if self.frame_no == 2 {
                     r.request_focus();
@@ -1539,6 +1540,7 @@ impl eframe::App for App {
             self.drag_sprite(&ctx, s, img);
         }
         self.cache.pump(&ctx, self.frame_no);
+        window::edges(ui, p.line);
     }
 }
 
