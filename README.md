@@ -89,8 +89,8 @@ Windows only. Built with Rust, wgpu and egui.
 ### Build
 
 ```powershell
-git clone https://github.com/higepup/modelshelf
-cd modelshelf
+git clone https://github.com/xolopup/assettray
+cd assettray
 cargo build --release
 ```
 
