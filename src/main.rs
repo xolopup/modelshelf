@@ -6,9 +6,11 @@ mod gui;
 mod index;
 mod items;
 mod model;
+mod packer;
 mod playall;
 mod player;
 mod render;
+mod resonite;
 mod sprites;
 mod sprites_ui;
 mod tags;
@@ -45,6 +47,9 @@ const USAGE: &str = "modelshelf - thumbnails, tags and search for folders of 3D 
                                    show an indexed sprite's frames, clips and timing, or correct them:
                                    columns x rows of a sheet (1x1: not an animation), number of frames,
                                    frames a second; --reset goes back to what was detected
+  modelshelf resonite FILE [--clip NAME] [--out PATH]
+                                   write an indexed sprite as a .resonitepackage to drop into Resonite
+                                   (default: all its clips, into the current folder)
   modelshelf textures MODEL          list a model's original texture files (see README)
 
   --library DIR                    where the index lives (default: MODELSHELF_HOME, else %LOCALAPPDATA%\\modelshelf)
@@ -98,18 +103,61 @@ fn find_root(c: &rusqlite::Connection, dir: &str) -> Result<db::Root> {
     }
 }
 
+/// The entry of a sprite's file.
+fn find_sprite(c: &rusqlite::Connection, file: &str) -> Result<db::Detail> {
+    let path = PathBuf::from(file);
+    let path = dunce::canonicalize(&path).or_else(|_| std::path::absolute(&path))?;
+    match sprites::find(c, &path)?.map(|id| db::detail(c, id)).transpose()?.flatten() {
+        Some(d) => Ok(d),
+        None => bail!("{} is not a sprite in the index", path.display()),
+    }
+}
+
+/// Writes a sprite's Resonite package.
+fn package(lib: &Library, file: &str, clip: Option<String>, out: Option<PathBuf>) -> Result<()> {
+    if file.is_empty() {
+        bail!("which file? modelshelf resonite <file>");
+    }
+    let d = find_sprite(&lib.open()?, file)?;
+    let clip = match clip {
+        Some(name) => {
+            let names: Vec<String> = d.anim.iter().flat_map(|a| &a.clips).enumerate().map(|(i, c)| c.label(i)).collect();
+            let Some(i) = names.iter().position(|n| n.eq_ignore_ascii_case(&name)) else {
+                bail!("{} has no clip {name}{}{}", d.name, if names.is_empty() { "" } else { ", only: " }, names.join(", "))
+            };
+            Some(i)
+        }
+        None => None,
+    };
+    let start = std::time::Instant::now();
+    let Some(b) = resonite::build(&resonite::Sprite::of(&d, clip), &AtomicBool::new(false))? else { return Ok(()) };
+    let time = start.elapsed();
+    let name = resonite::file_name(&b.title);
+    let out = match out {
+        Some(p) if p.is_dir() => p.join(name),
+        Some(p) => p,
+        None => name.into(),
+    };
+    std::fs::write(&out, &b.bytes).map_err(|e| anyhow::anyhow!("{}: {e}", out.display()))?;
+    println!("{}  {}", b.title, out.display());
+    println!("frames      {}, in {} cell(s)", b.frames, b.cells);
+    let (image, (cols, rows)) = (if b.original { "the original file" } else { "packed again" }, b.grid);
+    println!("sheet       {} x {} px, {cols} x {rows} cells, {image}", b.sheet.0, b.sheet.1);
+    println!("speed       {}", b.fps.map_or("still".into(), |f| format!("{} fps", (f * 1000.0).round() / 1000.0)));
+    println!("built in    {} ms, {} bytes", time.as_millis(), b.bytes.len());
+    if let Some(n) = &b.note {
+        println!("note        {n}");
+    }
+    Ok(())
+}
+
 /// Prints a sprite's frames, after correcting them if asked to.
 fn frames(lib: &Library, file: &str, new: anim::Fix, reset: bool) -> Result<()> {
     if file.is_empty() {
         bail!("which file? modelshelf frames <file>");
     }
-    let path = PathBuf::from(file);
-    let path = dunce::canonicalize(&path).or_else(|_| std::path::absolute(&path))?;
     let c = lib.open()?;
-    let get = || match sprites::find(&c, &path)?.map(|id| db::detail(&c, id)).transpose()?.flatten() {
-        Some(d) => Ok(d),
-        None => bail!("{} is not a sprite in the index", path.display()),
-    };
+    let get = || find_sprite(&c, file);
     let mut d = get()?;
     if reset {
         sprites::clear_fix(lib, &d.key)?;
@@ -176,6 +224,7 @@ fn main() -> Result<()> {
     let mut kinds = db::Kinds::Models;
     let mut fix = anim::Fix::default();
     let mut reset = false;
+    let (mut clip, mut out) = (None, None);
     let mut rest = Vec::new();
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
@@ -206,6 +255,14 @@ fn main() -> Result<()> {
                 None => bail!("--fps needs a number"),
             },
             "--reset" => reset = true,
+            "--clip" => match it.next() {
+                Some(s) => clip = Some(s),
+                None => bail!("--clip needs the name of a clip"),
+            },
+            "--out" => match it.next() {
+                Some(s) => out = Some(PathBuf::from(s)),
+                None => bail!("--out needs a file or folder"),
+            },
             "-h" | "--help" => {
                 println!("{USAGE}");
                 return Ok(());
@@ -283,6 +340,7 @@ fn main() -> Result<()> {
             eprintln!("{} matches", hits.len());
             Ok(())
         }
+        "resonite" => package(&lib, &rest.join(" "), clip, out),
         "frames" => frames(&lib, &rest.join(" "), fix, reset),
         "textures" => {
             let model = std::path::absolute(rest.join(" "))?;

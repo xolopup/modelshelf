@@ -119,6 +119,11 @@ impl Clip {
         Clip { name: String::new(), frames: (0..count).collect(), ms: vec![ms; count as usize], loops }
     }
 
+    /// Its name for the user; `i`: its place among the clips.
+    pub fn label(&self, i: usize) -> String {
+        if self.name.is_empty() { format!("clip {}", i + 1) } else { self.name.clone() }
+    }
+
     /// The time of every frame, if it is the same.
     pub fn even_ms(&self) -> Option<f32> {
         self.ms.first().copied().filter(|a| self.ms.iter().all(|b| b == a))
@@ -207,7 +212,7 @@ impl Anim {
     }
 
     /// Where the frames are in the image; empty if every frame is an image of its own.
-    fn cells(&self) -> Vec<Cell> {
+    pub fn cells(&self) -> Vec<Cell> {
         let (w, h) = self.size;
         match &self.frames {
             Frames::Grid { cols, count, .. } => (0..*count).map(|i| Cell { x: i % cols * w, y: i / cols * h, w, h, ..Default::default() }).collect(),

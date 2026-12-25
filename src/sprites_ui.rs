@@ -1,10 +1,12 @@
 //! The window's sprite parts: sharp pictures on whole pixels, the folder's models / sprites / both chips,
-//! the details panel's play controls, correction form, frames list and group buttons, and the hint for folders that
-//! only hold images. What plays is in player.rs.
+//! the details panel's play controls, correction form, frames list and group buttons, dragging as Resonite packages,
+//! and the hint for folders that only hold images. What plays is in player.rs.
 use crate::anim::{self, Anim, Fix, Source};
 use crate::gui::{self, Action, Load, ThumbCache};
 use crate::index::Library;
+use crate::packer::{self, For, Packer, Taken};
 use crate::player::{Player, Sheet, SheetTask};
+use crate::resonite::Sprite;
 use crate::{db, sprites, theme, widgets};
 use anyhow::{Result, bail};
 use eframe::egui::{self, load::SizedTexture, Color32, Pos2, Rect, Ui, Vec2};
@@ -262,7 +264,7 @@ pub fn controls(ui: &mut Ui, player: &mut Player) {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             for i in std::iter::once(None).chain((0..clips.len()).map(Some)) {
-                let (name, n) = i.map_or(("all".into(), clips.iter().map(|c| c.frames.len()).sum()), |i| (clip_name(&clips[i], i), clips[i].frames.len()));
+                let (name, n) = i.map_or(("all".into(), clips.iter().map(|c| c.frames.len()).sum()), |i| (clips[i].label(i), clips[i].frames.len()));
                 if widgets::chip(ui, m.clip() == i, false, &name, &n.to_string()).clicked() {
                     choice = Some(i);
                 }
@@ -275,10 +277,6 @@ pub fn controls(ui: &mut Ui, player: &mut Player) {
     if let Some(note) = &m.note {
         ui.add(egui::Label::new(egui::RichText::new(format!("Shown here: {note}")).color(p.muted)).wrap());
     }
-}
-
-fn clip_name(c: &anim::Clip, i: usize) -> String {
-    if c.name.is_empty() { format!("clip {}", i + 1) } else { c.name.clone() }
 }
 
 /// Frames per second, without needless decimals.
@@ -750,6 +748,140 @@ pub fn frames(ui: &mut Ui, cache: &mut ThumbCache, thumbs: &Path, d: &db::Detail
         }
     });
     event
+}
+
+// ---------------------------------------------------------------- Resonite
+
+/// How long the pointer has to rest on a tile before its package is made, in seconds.
+const REST: f64 = 0.3;
+/// A drag waits this long for a package that is not finished.
+const PATIENCE: Duration = Duration::from_millis(300);
+
+/// Dragging sprites out as Resonite packages: the choice, and what is made ahead.
+pub struct DragAs {
+    resonite: bool,
+    /// remembers the choice
+    file: PathBuf,
+    packer: Packer,
+    /// the tile under the pointer, and since when
+    hover: Option<(i64, f64)>,
+    /// what was asked for last, so that the entry isn't read in every repaint
+    tile: Option<i64>,
+    details: Option<(String, Option<usize>)>,
+}
+
+impl DragAs {
+    pub fn new(lib: &Library) -> DragAs {
+        let file = lib.dir.join("drag-as.txt");
+        let resonite = std::fs::read_to_string(&file).is_ok_and(|s| s.trim() == "resonite");
+        DragAs { resonite, file, packer: Packer::new(packer::temp_dir()), hover: None, tile: None, details: None }
+    }
+
+    /// Sprites are dragged out as packages.
+    pub fn resonite(&self) -> bool {
+        self.resonite
+    }
+
+    /// `drag as: files / Resonite`. Returns why the choice couldn't be remembered.
+    pub fn choice(&mut self, ui: &mut Ui) -> Result<()> {
+        ui.label(egui::RichText::new("drag as:").color(widgets::pal(ui).muted));
+        let mut new = None;
+        for (resonite, label, tip) in [
+            (false, "files", "Dragging a sprite out gives its image files."),
+            (true, "Resonite", "Dragging a sprite out gives a Resonite package: drop it in Resonite and it is there as an object, playing. No mod is needed. Models are always dragged as files."),
+        ] {
+            if widgets::chip(ui, self.resonite == resonite, false, label, "").on_hover_text(tip).clicked() && self.resonite != resonite {
+                new = Some(resonite);
+            }
+        }
+        let Some(resonite) = new else { return Ok(()) };
+        self.resonite = resonite;
+        Ok(std::fs::write(&self.file, if resonite { "resonite" } else { "files" })?)
+    }
+
+    /// Entries may have changed: look at them again.
+    pub fn changed(&mut self) {
+        self.tile = None;
+        self.details = None;
+    }
+
+    /// Call for the tile under the pointer: makes its package once the pointer rests on it or presses it.
+    pub fn over(&mut self, ctx: &egui::Context, c: &rusqlite::Connection, h: &db::Hit, pressed: bool) {
+        if !self.resonite || h.kind != db::Kind::Sprite {
+            return;
+        }
+        let now = ctx.input(|i| i.time);
+        let since = self.hover.filter(|x| x.0 == h.id).map_or(now, |x| x.1);
+        self.hover = Some((h.id, since));
+        if self.tile == Some(h.id) {
+            return;
+        }
+        let left = REST - (now - since);
+        if left > 0.0 && !pressed {
+            ctx.request_repaint_after(Duration::from_secs_f64(left));
+            return;
+        }
+        self.tile = Some(h.id);
+        if let Some(d) = db::detail(c, h.id).ok().flatten().filter(|d| d.path == h.path) {
+            self.packer.prepare(For::Tile, Sprite::of(&d, None), wake(ctx));
+        }
+    }
+
+    /// The details panel's row. `clip`: the one chosen to play. Returns whether a drag of it started.
+    pub fn row(&mut self, ui: &mut Ui, pic: Option<SizedTexture>, d: &db::Detail, clip: Option<usize>) -> bool {
+        let what = (d.key.clone(), clip);
+        if self.details.as_ref() != Some(&what) {
+            self.details = Some(what);
+            self.packer.prepare(For::Details, Sprite::of(d, clip), wake(ui.ctx()));
+        }
+        let tip = "Drag this into Resonite to get the sprite as an object, playing the clip that is chosen above. No mod is needed.";
+        widgets::section(ui, "Resonite", Some(tip), |ui| {
+            let (mut note, mut below) = ("preparing…".to_string(), None);
+            match self.packer.look(For::Details) {
+                Some(Ok(b)) => {
+                    let speed = b.fps.map(|f| format!("{} frames · {} fps · ", b.frames, (f * 100.0).round() / 100.0));
+                    note = speed.unwrap_or_default() + &gui::fmt_size(b.bytes.len() as i64);
+                    below = b.note.clone().map(|n| (n, widgets::pal(ui).muted));
+                }
+                Some(Err(e)) => {
+                    note = String::new();
+                    below = Some((format!("Can't be made: {e}"), widgets::pal(ui).error));
+                }
+                None => {}
+            }
+            let r = widgets::image_row(ui, None, "Resonite package", &note);
+            if let Some(t) = pic {
+                paint(ui, Rect::from_min_size(r.rect.min + Vec2::splat(2.0), Vec2::splat(widgets::PREVIEW)), t);
+            }
+            let r = r.on_hover_text(tip);
+            if let Some((text, color)) = below {
+                ui.add(egui::Label::new(egui::RichText::new(text).color(color)).wrap());
+            }
+            r.drag_started_by(egui::PointerButton::Primary)
+        })
+    }
+
+    /// The package of a sprite as a file to drag now. Err: what to say instead.
+    pub fn take(&mut self, ctx: &egui::Context, s: Sprite) -> Result<(PathBuf, Option<String>), String> {
+        match self.packer.take(s, PATIENCE, wake(ctx)) {
+            Taken::Ready(path, b) => Ok((path, b.note.clone())),
+            Taken::Later => Err("preparing for Resonite, drag again".into()),
+            Taken::Failed(e) => Err(format!("error: no Resonite package: {e}")),
+        }
+    }
+
+    /// For the status line, once: a package that was not ready for its drag is now.
+    pub fn poll(&mut self) -> Option<String> {
+        Some(match self.packer.late()? {
+            Ok(name) => format!("√ {name} is ready for Resonite, drag it again"),
+            Err(e) => format!("error: no Resonite package: {e}"),
+        })
+    }
+}
+
+fn wake(ctx: &egui::Context) -> impl FnOnce() + Send + 'static {
+    let ctx = ctx.clone();
+    move || ctx.request_repaint()
 }
 
 #[cfg(test)]

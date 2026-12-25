@@ -1,5 +1,6 @@
 //! egui browser in the Avipack TUI look: search box, tag chips, thumbnail grid, details panel.
 use crate::index::{Event, Library};
+use crate::resonite::Sprite;
 use crate::theme::{self, Palette};
 use crate::{ai, db, index, playall, player, sprites, sprites_ui, textures, widgets};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -91,6 +92,7 @@ struct App {
     image_hint: sprites_ui::ImageHint,
     player: player::Player,
     play_all: playall::PlayAll,
+    drag_as: sprites_ui::DragAs,
     has_sprites: bool,
     fix_form: sprites_ui::Form,
     saver: sprites_ui::Saver,
@@ -132,6 +134,7 @@ impl App {
         let roots = db::roots(&conn).unwrap_or_default();
         let unit = sprites_ui::unit(&roots);
         let play_all = playall::PlayAll::new(&lib);
+        let drag_as = sprites_ui::DragAs::new(&lib);
         Self {
             lib,
             thumbs,
@@ -175,6 +178,7 @@ impl App {
             image_hint: Default::default(),
             player: player::Player::new(),
             play_all,
+            drag_as,
             has_sprites: false,
             fix_form: Default::default(),
             saver: Default::default(),
@@ -242,6 +246,7 @@ impl App {
                     self.last_query.push('\u{0}');
                     self.player.changed();
                     self.play_all.changed();
+                    self.drag_as.changed();
                     if selected {
                         self.fix_form = Default::default();
                         self.reload_selection();
@@ -335,6 +340,7 @@ impl App {
             self.reload_roots();
             self.reload_selection();
             self.play_all.changed();
+            self.drag_as.changed();
         }
         if let Some(r) = finished {
             let done = r.as_ref().is_ok_and(|s| s.starts_with('√'));
@@ -770,6 +776,20 @@ impl App {
         };
     }
 
+    /// Hand a sprite to Windows as a Resonite package.
+    fn drag_package(&mut self, ctx: &egui::Context, frame: &eframe::Frame, s: Sprite, img: Option<PathBuf>) {
+        match self.drag_as.take(ctx, s) {
+            Ok(_) if !button_down() => self.status = "ready for Resonite, drag again".into(),
+            Ok((path, note)) => {
+                self.drag_out(frame, vec![path], img);
+                if let (Some(n), true) = (note, self.status.starts_with('√')) {
+                    self.status += &format!(" ({n})");
+                }
+            }
+            Err(e) => self.status = e,
+        }
+    }
+
     /// Copying takes all files, the other actions the first.
     fn act(&mut self, files: &[String], what: Action) {
         let Some(p) = files.first().map(PathBuf::from) else { return };
@@ -905,6 +925,16 @@ fn find_f3d() -> Option<PathBuf> {
     c.into_iter().find(|p| p.is_file())
 }
 
+/// Whether a mouse button is held right now. egui only knows it as of the start of the repaint.
+fn button_down() -> bool {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetAsyncKeyState(key: i32) -> i16;
+    }
+    // left or right: they may be swapped
+    unsafe { GetAsyncKeyState(1) < 0 || GetAsyncKeyState(2) < 0 }
+}
+
 fn copy_files_to_clipboard(files: &[String]) -> Result<()> {
     use clipboard_win::{formats, Clipboard, Setter};
     let _clip = Clipboard::new_attempts(10).map_err(|e| anyhow::anyhow!("clipboard: {e}"))?;
@@ -945,6 +975,7 @@ impl eframe::App for App {
         let p = Palette::of(&ctx);
         let mut pending: Option<(Vec<String>, Action)> = None;
         let mut drag_out: Option<Drag> = None;
+        let mut drag_package: Option<(Sprite, Option<PathBuf>)> = None;
         let pad = |x: i8, y: i8| egui::Frame::NONE.fill(p.bg).inner_margin(egui::Margin::symmetric(x, y));
 
         egui::Panel::top("search").frame(pad(12, 8)).show(ui, |ui| {
@@ -975,7 +1006,7 @@ impl eframe::App for App {
                     self.show_folders = !self.show_folders;
                 }
                 ui.add_space(8.0);
-                let w = (ui.available_width() - if self.has_sprites { 380.0 } else { 290.0 }).max(200.0);
+                let w = (ui.available_width() - if self.has_sprites { 620.0 } else { 290.0 }).max(200.0);
                 let r = widgets::field(ui, &mut self.query, "search  chair wood  ai:furniture -cutout  tris<5000", w);
                 if self.frame_no == 2 {
                     r.request_focus();
@@ -1029,6 +1060,9 @@ impl eframe::App for App {
                         if let Err(e) = self.play_all.set(!self.play_all.on()) {
                             self.status = format!("error: {e}");
                         }
+                    }
+                    if let Err(e) = self.drag_as.choice(ui) {
+                        self.status = format!("error: {e}");
                     }
                 }
             });
@@ -1172,7 +1206,13 @@ impl eframe::App for App {
                     if let Some(fix) = self.fix_form.show(ui, &d, self.saver.saving(&d.key)) {
                         self.saver.start(&ctx, &self.lib, &d, fix);
                     }
-                    sprites_ui::facts(ui, &d, self.player.selected().and_then(|m| m.clip()));
+                    let clip = self.player.selected().and_then(|m| m.clip());
+                    let pic = d.thumb.as_ref().and_then(|t| sprites_ui::thumb(ui, &mut self.cache, &self.thumbs, t, widgets::PREVIEW, self.frame_no));
+                    if self.drag_as.row(ui, pic, &d, clip) {
+                        let img = d.thumb.as_ref().map(|t| self.thumbs.join(format!("{t}.png")));
+                        drag_package = Some((Sprite::of(&d, clip), img));
+                    }
+                    sprites_ui::facts(ui, &d, clip);
                     match sprites_ui::frames(ui, &mut self.cache, &self.thumbs, &d, &mut self.all_frames, self.frame_no) {
                         Some(sprites_ui::FrameEvent::Act(path, a)) => pending = Some((vec![path], a)),
                         Some(sprites_ui::FrameEvent::Drag(path, img)) => drag_out = Some((vec![path], img)),
@@ -1378,6 +1418,9 @@ impl eframe::App for App {
                                 fg,
                             );
                             let resp = resp.on_hover_text(&h.path);
+                            if hov || resp.is_pointer_button_down_on() {
+                                self.drag_as.over(&ctx, &self.conn, &h, resp.is_pointer_button_down_on());
+                            }
                             if resp.clicked() {
                                 clicked = Some((h.id, false));
                             }
@@ -1387,7 +1430,14 @@ impl eframe::App for App {
                             if resp.drag_started_by(egui::PointerButton::Primary) {
                                 let ext = if h.kind == db::Kind::Sprite { "png" } else { "s.jpg" };
                                 let small = h.thumb.as_ref().map(|t| self.thumbs.join(format!("{t}.{ext}")));
-                                drag_out = Some((self.files_of(&h).into_iter().map(PathBuf::from).collect(), small));
+                                if h.kind == db::Kind::Sprite && self.drag_as.resonite() {
+                                    match db::detail(&self.conn, h.id).ok().flatten().filter(|d| d.path == h.path) {
+                                        Some(d) => drag_package = Some((Sprite::of(&d, None), small)),
+                                        None => self.status = "error: the sprite is gone. Click Check again under Folders".into(),
+                                    }
+                                } else {
+                                    drag_out = Some((self.files_of(&h).into_iter().map(PathBuf::from).collect(), small));
+                                }
                             }
                             resp.context_menu(|ui| {
                                 if let Some(a) = file_menu(ui, self.f3d_for(h.kind), h.files.max(1) as usize) {
@@ -1477,8 +1527,14 @@ impl eframe::App for App {
         if let Some(s) = self.image_hint.poll(&self.roots) {
             self.status = s;
         }
+        if let Some(s) = self.drag_as.poll() {
+            self.status = s;
+        }
         if let Some((files, img)) = drag_out {
             self.drag_out(frame, files, img);
+        }
+        if let Some((s, img)) = drag_package {
+            self.drag_package(&ctx, frame, s, img);
         }
         self.cache.pump(&ctx, self.frame_no);
     }

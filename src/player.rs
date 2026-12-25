@@ -28,9 +28,9 @@ pub struct Step {
     /// frame number from 0
     pub frame: usize,
     /// how long it shows at normal speed, in milliseconds
-    ms: f64,
+    pub ms: f64,
     /// this long more, at any speed
-    hold: f64,
+    pub hold: f64,
 }
 
 impl Step {

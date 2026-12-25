@@ -64,6 +64,7 @@ Windows only. Built with Rust, wgpu and egui.
 **Getting the file**
 - **Drag** a thumbnail out of the window to copy the file into Explorer, Blender, Resonite or any app that takes files. An animated sprite gives all its frames.
 - **Files** in the details panel lists every format of the model. Drag any of them out, or right-click for more.
+- **Drag as Resonite:** choose **drag as: Resonite** at the top, and dragging a sprite out gives a `.resonitepackage` instead of image files. Drop it in Resonite and the sprite is there as an object, playing. See [sprites in Resonite](#sprites-in-resonite).
 - **Frames** in the details panel lists the files of an animated sprite. Drag one out to get only that frame.
 - **Textures** in the details panel lists the original image files of a model, also swap textures that aren't embedded in it, if its exporter [listed them](#original-textures-optional). Drag them out, or use **Copy all files**.
 - **Double-click** to open the model in [F3D](https://f3d.app) if it's installed, otherwise in the default app. Sprites always open in the default app.
@@ -170,6 +171,17 @@ Without a time of its own, an animation plays at 12 frames a second. A clip that
 - A new grid replaces the clips by one. A new speed alone keeps them.
 - If the image gets another size later, the correction stays, the details panel says so, and the sprite gets the tag `check-frames`. Saving again removes it.
 
+### Sprites in Resonite
+
+With **drag as: Resonite** (shown when there are sprites, remembered), a thumbnail dragged out gives the whole sprite with all its clips. The row **Resonite package** in the details panel is always there and gives the clip that is chosen to play. No mod is needed. Models and single frames are always dragged as files.
+
+- The object is a flat picture, half a metre on its longest side, with sharp pixels. It is visible from both sides and can be grabbed and scaled.
+- Resonite plays the cells of one image at a steady speed. If frames show for different times, or the last one is held, some of them are in the image more than once. The timing can be rounded a little.
+- The image is at most 4096 pixels wide and high and has at most 1024 cells. Longer animations are shrunk to no less than half their size, then leave out frames. The details panel and the status line say so.
+- Packages are made in the background. If a big one isn't ready when you drag it, the status line says so: drag it again a moment later.
+- They are temporary files in `%TEMP%\modelshelf\resonite`, deleted a day later when modelshelf starts.
+- Resonite doesn't officially support packages made by other programs, so an update of it could break this. Dragging files is not affected.
+
 ### AI tags
 
 - **Edit word list** in the Folders panel opens `vocab.txt`:
@@ -208,6 +220,8 @@ modelshelf textures D:\models\chair.glb     # print its original texture files
 modelshelf frames D:\art\run.png            # print a sprite's frames, clips and timing
 modelshelf frames D:\art\run.png --grid 8x3 --count 20 --fps 10   # correct them (1x1: not an animation)
 modelshelf frames D:\art\run.png --reset    # back to what was detected
+modelshelf resonite D:\art\run.png          # write run.resonitepackage into the current folder
+modelshelf resonite D:\art\hero.png --clip walk --out D:\out   # one clip, into a file or folder
 ```
 
 `modelshelf index` options:
@@ -267,8 +281,10 @@ An exporter can tell modelshelf which image files belong to which model. Put a `
 | `src/textures.rs` | original texture lists (`modelshelf-textures.json`) |
 | `src/db.rs` | SQLite schema, full-text search and the query parser |
 | `src/gui.rs` | the window |
-| `src/sprites_ui.rs` | the window's sprite parts: sharp pictures, play controls, correction form, folder chips, frames list |
+| `src/sprites_ui.rs` | the window's sprite parts: sharp pictures, play controls, correction form, folder chips, frames list, dragging as Resonite packages |
 | `src/player.rs` | playing one sprite, under the pointer and in the details panel: timing, loading frames, textures |
 | `src/playall.rs` | playing all sprites in view at once |
+| `src/resonite.rs` | building a `.resonitepackage` from a sprite: timing, the sheet, the object, the file |
+| `src/packer.rs` | making packages ahead of time on threads, temporary files |
 | `src/theme.rs`, `src/widgets.rs` | Avipack TUI palettes, style and controls |
 | `classify/` | the AI tagger script and default word list (built into the exe) |
